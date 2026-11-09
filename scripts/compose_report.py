@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from common import REPORT_BANNER, REPORT_TYPE, attach_pagination, call_tool_once, collect_detail_pages, json_dumps, load_json_file, paid_call_scope, print_json
 import mcp_client
+from semantic_review import prepare_draft
 from render_report import render_html, render_markdown, html_to_pdf
 
 SAMPLE_PATH = pathlib.Path(__file__).resolve().parent.parent / "assets" / "report.example.json"
@@ -1339,6 +1340,8 @@ def main() -> None:
             fair_result_index=args.fair_result_index,
             max_pages=args.max_pages,
         )
+
+    payload = prepare_draft(payload)
 
     if args.output:
         out = pathlib.Path(args.output).expanduser()
