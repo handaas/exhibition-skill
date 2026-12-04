@@ -145,7 +145,7 @@ python scripts/compose_report.py \
   --pdf-output output/report.pdf
 ```
 
-同时产出四个文件：
+同时产出以下文件：
 
 | 文件 | 说明 |
 | --- | --- |
@@ -153,22 +153,12 @@ python scripts/compose_report.py \
 | `output/report.md` | Markdown 格式，适合放入 Wiki / 文档系统 |
 | `output/report.json` | 结构化原始数据，适合二次处理 |
 | `output/report.pdf` | 打印友好版，需安装 Playwright；含图表的生成另需 Node.js |
+| `output/线下营销参展日历与获客名单_<主体>.xlsx` | 多工作表参展日历台账，汇总展会排期、常驻展馆与频次、相似展会及参展企业名录 |
+| `output/线下参展排期与倒计时日历_<主体>.html` | 离线交互参展日历看板，支持按来源筛选与查看年度参展趋势，浏览器直接打开 |
+
+可选参数：附加 `--no-deliverables` 时仅生成基础报告；附加 `--basic-only` 时跳过相似展会检索。
 
 HTML 打开时先显示生成期内嵌的静态 SVG 图表，无需 JavaScript；允许 JavaScript 时再以 ECharts 增强 tooltip、图例等交互，交互失败仍保留静态图表。静态优先渲染不保证会剥离 SVG / 图片或只展示 HTML 源码的平台能显示图表。
-
-<!-- DOMAIN_DELIVERABLES_README_DOC -->
-### 领域原生交付物（Multi-Format Deliverables）
-
-除标准 `report.html` / `report.md` / `report.json` 外，默认还在同一输出目录自动生成贴合本领域工作流的高价值交付件：
-
-| 文件 | 说明 |
-| --- | --- |
-| `线下营销参展日历与获客名单_<主体>.xlsx` | 4-Sheet 参展日历（展会日程与倒计时日历 / 常驻展馆与年度频次 / 相似行业展会推荐 / 参展企业与获客名单） |
-| `线下参展排期与倒计时日历_<主体>.html` | 纯离线交互参展排期与倒计时日历（来源筛选 + 年度参展趋势 + 静态 `<svg>` 保底），零外部 CDN |
-
-- 依赖扩展：`openpyxl`；可在命令行附加 `--no-deliverables` 仅输出基础 HTML/MD/JSON。
-- 兼容性参数：附加 `--basic-only` 可跳过本 Skill 兼容新增的扩展 MCP 工具调用（`exhibition_bigdata_similar_exhibitions`），仅保留基础工具调用。
-- **核验与边界**：严格区分企业历史参展模式与行业展会检索模式；展会排期与展馆以主办方最新官方通知复核为准。
 
 ### 重渲染已有 JSON
 
