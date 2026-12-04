@@ -32,8 +32,15 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from common import REPORT_BANNER, REPORT_TYPE, attach_pagination, call_tool_once, collect_detail_pages, json_dumps, load_json_file, paid_call_scope, print_json
 import mcp_client
+from exhibition_conclusions import synthesize_exhibition_conclusions
 from semantic_review import prepare_draft
 from render_report import render_html, render_markdown, html_to_pdf
+from exhibition_calendar_model import build_exhibition_calendar_model
+from exhibition_hygiene import clean_exhibition_payload, summarize_exhibition_hygiene
+from exhibition_forensics import build_exhibition_forensics
+from exhibition_cross_probe import probe_exhibitor_buyers
+from deliver_exhibition_workbook import build_exhibition_workbook
+from deliver_exhibition_calendar import render_exhibition_calendar_html
 
 SAMPLE_PATH = pathlib.Path(__file__).resolve().parent.parent / "assets" / "report.example.json"
 
@@ -44,6 +51,54 @@ T_VENUE = "exhibition_bigdata_exhibition_venue_search"
 T_EXHIBITION = "exhibition_bigdata_exhibition_search"
 T_EXHIBITOR = "exhibition_bigdata_exhibitor_search"
 T_FAIR_EXHIBITORS = "exhibition_bigdata_exhibition_exhibitors"
+T_SIMILAR = "exhibition_bigdata_similar_exhibitions"
+
+
+def _available_tool_names() -> set[str]:
+    try:
+        if not mcp_client.get_connection_config():
+            return set()
+        return set(mcp_client.tool_names())
+    except Exception:
+        return set()
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = _re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip()).strip("_")
+    return (cleaned or "展会营销")[:40]
+
+
+def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> List[Dict[str, str]]:
+    """Produce Exhibition Calendar Excel & Offline Calendar HTML (with L3/L4 forensics & opt-in hiding)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subject = payload.get("subject") or {}
+    ds = payload.get("data_source") or {}
+    en = ds.get("enabled_modules") or {}
+    deep_on = bool(en.get("deep_probe_enabled", True))
+    ext_on = bool(en.get("extended_enabled", True))
+    core = payload.setdefault("core_analysis", {})
+    if "exhibition_calendar" not in core:
+        core["exhibition_calendar"] = build_exhibition_calendar_model(
+            payload, dry_run=bool(ds.get("dry_run"))
+        )
+    if "exhibition_forensics" not in core:
+        core["exhibition_forensics"] = build_exhibition_forensics(
+            payload,
+            dry_run=bool(ds.get("dry_run")),
+            deep_probe_enabled=deep_on,
+            extended_enabled=ext_on,
+        )
+    safe_name = _safe_filename(str(subject.get("enterprise") or subject.get("match_raw") or "展会营销"))
+    xlsx_path = out_dir / f"线下营销参展日历与获客名单_{safe_name}.xlsx"
+    html_path = out_dir / f"线下参展排期与倒计时日历_{safe_name}.html"
+    build_exhibition_workbook(payload, xlsx_path)
+    html_path.write_text(render_exhibition_calendar_html(payload), encoding="utf-8")
+    deliverables = [
+        {"kind": "xlsx", "title": "线下营销参展日历与获客名单（Excel）", "path": str(xlsx_path)},
+        {"kind": "calendar_html", "title": "线下参展排期与倒计时日历（HTML）", "path": str(html_path)},
+    ]
+    payload["deliverables"] = deliverables
+    return deliverables
 
 
 # --------------------------------------------------------------------------- #
@@ -290,8 +345,10 @@ def build_caliber(subject: Mapping[str, Any], search_mode: bool) -> Dict[str, An
         match_target = subject.get("match_raw") or "市场检索（无指定企业）"
         match_type = "市场检索模式：按展馆区域 / 展会区域 / 展会行业 / 展会关键词检索，与特定企业主体无关"
     else:
+        kw_labels = {"name": "企业名称", "socialCreditCode": "统一社会信用代码", "regNumber": "注册号", "nameId": "企业ID"}
+        kw_cn = kw_labels.get(str(subject.get("keywordType") or "name"), str(subject.get("keywordType") or "企业名称"))
         match_target = subject.get("enterprise") or subject.get("match_raw")
-        match_type = f"展会参与按企业主体匹配（keywordType={subject.get('keywordType', 'name')}）；支持企业名称/注册号/统一社会信用代码/企业 id"
+        match_type = f"展会参与按企业主体匹配（匹配依据：{kw_cn}）；支持企业名称/注册号/统一社会信用代码/企业 id"
     scopes: Dict[str, Any] = {}
     scope_value = subject.get("query_scopes")
     if isinstance(scope_value, dict):
@@ -820,7 +877,13 @@ def build_abstract(subject: Mapping[str, Any], core: Mapping[str, Any], metrics:
 # Dry-run sample
 # --------------------------------------------------------------------------- #
 
-def build_dry_run_payload(raw: str, keyword_type: str) -> Dict[str, Any]:
+def build_dry_run_payload(
+    raw: str,
+    keyword_type: str,
+    *,
+    deep_probe: bool = True,
+    include_extended: bool = True,
+) -> Dict[str, Any]:
     try:
         sample = load_json_file(SAMPLE_PATH)
     except Exception:
@@ -828,9 +891,33 @@ def build_dry_run_payload(raw: str, keyword_type: str) -> Dict[str, Any]:
     sample = sample if isinstance(sample, dict) else {}
     subject = sample.get("subject") or {"enterprise": raw, "matchKeyword": raw, "keywordType": keyword_type, "match_raw": raw}
     subject = {**subject, "match_raw": raw, "keywordType": keyword_type}
-    core = sample.get("core_analysis") or {}
+    core = copy.deepcopy(sample.get("core_analysis") or {})
+    audits = []
+    if isinstance(core.get("participation"), list):
+        cleaned_p, aud_p = clean_exhibition_payload(core["participation"], dataset="企业参展(样例)", kind="fair")
+        core["participation"] = cleaned_p
+        audits.append(aud_p)
+    if include_extended and isinstance(core.get("similar_exhibitions"), list):
+        cleaned_s, aud_s = clean_exhibition_payload(core["similar_exhibitions"], dataset="相似展会(样例)", kind="fair")
+        core["similar_exhibitions"] = cleaned_s
+        audits.append(aud_s)
+    elif not include_extended:
+        core.pop("similar_exhibitions", None)
+    data_hygiene = summarize_exhibition_hygiene(audits)
     metrics = sample.get("metrics") or []
-    return apply_content_review(_assemble(subject, core, metrics, dry_run=True, search_mode=bool(subject.get("search_mode"))))
+    report = apply_content_review(_assemble(subject, core, metrics, dry_run=True, search_mode=bool(subject.get("search_mode"))))
+    report.setdefault("data_source", {})["data_hygiene"] = data_hygiene
+    report["data_source"]["enabled_modules"] = {
+        "deep_probe_enabled": bool(deep_probe),
+        "extended_enabled": bool(include_extended),
+    }
+    report.setdefault("core_analysis", {})["exhibition_forensics"] = build_exhibition_forensics(
+        report,
+        dry_run=True,
+        deep_probe_enabled=bool(deep_probe),
+        extended_enabled=bool(include_extended),
+    )
+    return synthesize_exhibition_conclusions(report)
 
 
 # --------------------------------------------------------------------------- #
@@ -1102,13 +1189,22 @@ def build_payload(
     fair_exhibitors: Optional[str] = None,
     fair_result_index: Optional[int] = None,
     max_pages: int = 1,
+    include_extended: bool = False,
+    deep_probe: bool = False,
+    probe_top: int = 10,
 ) -> Dict[str, Any]:
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
         raise ValueError("max_pages 必须为正整数")
     if fair_exhibitors:
-        return _build_fair_exhibitors_payload(fair_exhibitors, page_size, fair_result_index, max_pages)
+        return _build_fair_exhibitors_payload(
+            fair_exhibitors, page_size, fair_result_index, max_pages,
+            deep_probe=deep_probe, probe_top=probe_top, include_extended=include_extended,
+        )
     if search_target == "exhibition":
-        return _build_fair_search_payload(search_keyword or "", page_size, max_pages)
+        return _build_fair_search_payload(
+            search_keyword or "", page_size, max_pages,
+            deep_probe=deep_probe, probe_top=probe_top, include_extended=include_extended,
+        )
 
     search_mode = bool(venue_region or fair_region or fair_industries or search_keyword)
     resolved = resolve_enterprise_name(raw) if raw else {"enterprise": "", "resolved": False, "reason": "未指定企业（市场检索模式）"}
@@ -1116,7 +1212,13 @@ def build_payload(
     if raw and not resolved.get("resolved") and not search_mode:
         subject = build_subject(raw, resolved, keyword_type, False)
         subject["blocked_reason"] = resolved.get("reason") or "企业主体未唯一解析"
-        return apply_content_review(_assemble(subject, build_core_analysis(None, None, None, None), [], dry_run=False))
+        blocked = apply_content_review(_assemble(subject, build_core_analysis(None, None, None, None), [], dry_run=False))
+        blocked.setdefault("data_source", {})["data_hygiene"] = summarize_exhibition_hygiene([])
+        blocked["data_source"]["enabled_modules"] = {
+            "deep_probe_enabled": bool(deep_probe),
+            "extended_enabled": bool(include_extended),
+        }
+        return blocked
 
     participation: Any = None if not raw or not resolved.get("resolved") else collect_detail_pages(
         _safe_call, T_PARTICIPATION,
@@ -1152,6 +1254,21 @@ def build_payload(
         max_pages=max_pages,
     )
 
+    # First-step MCP data hygiene (before aggregation/forensics/deliverables)
+    hygiene_audits: List[Dict[str, Any]] = []
+    if participation is not None and not _is_api_error(participation):
+        participation, h_part = clean_exhibition_payload(participation, dataset="展会参与", kind="fair")
+        hygiene_audits.append(h_part)
+    if venue is not None and not _is_api_error(venue):
+        venue, h_ven = clean_exhibition_payload(venue, dataset="展馆查询", kind="venue")
+        hygiene_audits.append(h_ven)
+    if exhibition is not None and not _is_api_error(exhibition):
+        exhibition, h_exh = clean_exhibition_payload(exhibition, dataset="展会查询", kind="fair")
+        hygiene_audits.append(h_exh)
+    if exhibitor is not None and not _is_api_error(exhibitor):
+        exhibitor, h_exr = clean_exhibition_payload(exhibitor, dataset="展商查询", kind="exhibitor")
+        hygiene_audits.append(h_exr)
+
     subject = build_subject(raw or (search_keyword or fair_region or venue_region or "市场检索"), resolved, keyword_type, search_mode)
     subject["filters"] = {"venue_region": venue_region, "fair_region": fair_region, "fair_industries": fair_industries, "search_keyword": search_keyword}
     subject["query_scopes"] = {
@@ -1161,6 +1278,19 @@ def build_payload(
         "exhibitor": "展商地区/行业筛选口径" if (fair_region or fair_industries) else ("关键词口径" if search_keyword else "未请求"),
     }
     core = build_core_analysis(participation, venue, exhibition, exhibitor, search_keyword=search_keyword)
+    similar_raw = None
+    sim_kw = search_keyword or (
+        str((core.get("participation") or [{}])[0].get("展会名称") or "")
+        if isinstance(core.get("participation"), list) and core.get("participation")
+        else ""
+    )
+    if include_extended and sim_kw and sim_kw != "-" and T_SIMILAR in _available_tool_names():
+        similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": sim_kw, "pageIndex": 1, "pageSize": min(max(page_size, 1), 50)})
+        if not _is_api_error(similar_raw):
+            similar_raw, h_sim = clean_exhibition_payload(similar_raw, dataset="相似展会", kind="fair")
+            hygiene_audits.append(h_sim)
+            core["similar_exhibitions"] = [r for r in _first_list(similar_raw) if isinstance(r, dict)]
+    data_hygiene = summarize_exhibition_hygiene(hygiene_audits)
     metrics = build_metrics(participation, venue, exhibition, exhibitor)
     # --- Enterprise profile enrichment (from fuzzy_search) ---
     _enrich_metrics_with_profile(metrics, resolved.get("record") if isinstance(resolved, dict) else None)
@@ -1168,7 +1298,30 @@ def build_payload(
     report = apply_content_review(
         _assemble(subject, core, metrics, dry_run=False, search_mode=search_mode, tool_errors=_failed_tools({"展会参与": participation, "展馆查询": venue, "展会查询": exhibition, "展商查询": exhibitor}))
     )
-    return attach_pagination(report, {"展会参与明细": participation, "展馆查询": venue, "展会查询": exhibition, "展商查询": exhibitor})
+    if similar_raw is not None and not _is_api_error(similar_raw):
+        report.setdefault("data_source", {}).setdefault("products", []).append({"name": "相似展会", "product_id": "66d5b7e1537c3f61d646c510"})
+    report = attach_pagination(report, {"展会参与明细": participation, "展馆查询": venue, "展会查询": exhibition, "展商查询": exhibitor})
+    probe_res: Optional[Dict[str, Any]] = None
+    if deep_probe and probe_top > 0:
+        cand_exhibitors = list(core.get("exhibitor") or core.get("fair_exhibitors") or [])
+        probe_res = probe_exhibitor_buyers(
+            enterprise if resolved.get("resolved") else "",
+            cand_exhibitors,
+            max_entities=probe_top,
+        )
+    report.setdefault("core_analysis", {})["exhibition_forensics"] = build_exhibition_forensics(
+        report,
+        probe_result=probe_res,
+        dry_run=False,
+        deep_probe_enabled=bool(deep_probe),
+        extended_enabled=bool(include_extended),
+    )
+    report.setdefault("data_source", {})["data_hygiene"] = data_hygiene
+    report["data_source"]["enabled_modules"] = {
+        "deep_probe_enabled": bool(deep_probe),
+        "extended_enabled": bool(include_extended),
+    }
+    return synthesize_exhibition_conclusions(report)
 
 
 def _fair_search_subject(keyword: str, mode: str) -> Dict[str, Any]:
@@ -1193,17 +1346,32 @@ def _fair_search_subject(keyword: str, mode: str) -> Dict[str, Any]:
 
 
 @paid_call_scope
-def _build_fair_search_payload(keyword: str, page_size: int, max_pages: int = 1) -> Dict[str, Any]:
+def _build_fair_search_payload(
+    keyword: str,
+    page_size: int,
+    max_pages: int = 1,
+    *,
+    deep_probe: bool = False,
+    probe_top: int = 10,
+    include_extended: bool = False,
+) -> Dict[str, Any]:
     subject = _fair_search_subject(keyword, "fair_search")
     if not keyword.strip():
         subject["blocked_reason"] = "展会检索关键词为空"
-        return apply_content_review(_assemble(subject, build_core_analysis(None, None, None, None), [], dry_run=False, search_mode=True))
+        blocked = apply_content_review(_assemble(subject, build_core_analysis(None, None, None, None), [], dry_run=False, search_mode=True))
+        blocked.setdefault("data_source", {})["data_hygiene"] = summarize_exhibition_hygiene([])
+        blocked["data_source"]["enabled_modules"] = {"deep_probe_enabled": bool(deep_probe), "extended_enabled": bool(include_extended)}
+        return blocked
     exhibition = collect_detail_pages(
         _safe_call, T_EXHIBITION,
         {"matchKeyword": keyword, "pageSize": page_size},
         get_rows=_first_list, get_total=_safe_total, is_error=_is_api_error,
         max_pages=max_pages,
     )
+    hygiene_audits: List[Dict[str, Any]] = []
+    if not _is_api_error(exhibition):
+        exhibition, h_exh = clean_exhibition_payload(exhibition, dataset="展会查询", kind="fair")
+        hygiene_audits.append(h_exh)
     core = build_core_analysis(None, None, exhibition, None, search_keyword=keyword)
     metrics = build_metrics(None, None, exhibition, None)
     report = apply_content_review(
@@ -1216,11 +1384,26 @@ def _build_fair_search_payload(keyword: str, page_size: int, max_pages: int = 1)
             tool_errors=_failed_tools({"展会查询": exhibition}),
         )
     )
-    return attach_pagination(report, {"展会查询": exhibition})
+    report = attach_pagination(report, {"展会查询": exhibition})
+    report.setdefault("core_analysis", {})["exhibition_forensics"] = build_exhibition_forensics(
+        report, dry_run=False, deep_probe_enabled=bool(deep_probe), extended_enabled=bool(include_extended),
+    )
+    report.setdefault("data_source", {})["data_hygiene"] = summarize_exhibition_hygiene(hygiene_audits)
+    report["data_source"]["enabled_modules"] = {"deep_probe_enabled": bool(deep_probe), "extended_enabled": bool(include_extended)}
+    return synthesize_exhibition_conclusions(report)
 
 
 @paid_call_scope
-def _build_fair_exhibitors_payload(keyword: str, page_size: int, fair_result_index: Optional[int], max_pages: int = 1) -> Dict[str, Any]:
+def _build_fair_exhibitors_payload(
+    keyword: str,
+    page_size: int,
+    fair_result_index: Optional[int],
+    max_pages: int = 1,
+    *,
+    deep_probe: bool = False,
+    probe_top: int = 10,
+    include_extended: bool = False,
+) -> Dict[str, Any]:
     subject = _fair_search_subject(keyword, "fair_exhibitors")
     # 第一跳：展会检索仅用于确定 fairId 候选（选择边界），固定 1 页预算，不因选择而扩大付费调用。
     exhibition = collect_detail_pages(
@@ -1268,6 +1451,14 @@ def _build_fair_exhibitors_payload(keyword: str, page_size: int, fair_result_ind
     else:
         subject["blocked_reason"] = blocked_reason
 
+    hygiene_audits: List[Dict[str, Any]] = []
+    if not _is_api_error(exhibition):
+        exhibition, h_exh = clean_exhibition_payload(exhibition, dataset="展会筛选候选", kind="fair")
+        hygiene_audits.append(h_exh)
+    if fair_exhibitor_payload is not None and not _is_api_error(fair_exhibitor_payload):
+        fair_exhibitor_payload, h_fe = clean_exhibition_payload(fair_exhibitor_payload, dataset="指定展会参展企业", kind="exhibitor")
+        hygiene_audits.append(h_fe)
+
     core = build_core_analysis(None, None, exhibition, None, fair_exhibitor_payload, search_keyword=keyword)
     metrics = build_metrics(None, None, exhibition, None, fair_exhibitor_payload)
     tool_errors = _failed_tools({"展会查询": exhibition, "指定展会参展企业": fair_exhibitor_payload})
@@ -1281,7 +1472,16 @@ def _build_fair_exhibitors_payload(keyword: str, page_size: int, fair_result_ind
             tool_errors=tool_errors,
         )
     )
-    return attach_pagination(report, {"展会筛选候选": exhibition, "参展企业": fair_exhibitor_payload})
+    report = attach_pagination(report, {"展会筛选候选": exhibition, "参展企业": fair_exhibitor_payload})
+    probe_res: Optional[Dict[str, Any]] = None
+    if deep_probe and probe_top > 0 and isinstance(core.get("fair_exhibitors"), list) and core.get("fair_exhibitors"):
+        probe_res = probe_exhibitor_buyers("", core.get("fair_exhibitors") or [], max_entities=probe_top)
+    report.setdefault("core_analysis", {})["exhibition_forensics"] = build_exhibition_forensics(
+        report, probe_result=probe_res, dry_run=False, deep_probe_enabled=bool(deep_probe), extended_enabled=bool(include_extended),
+    )
+    report.setdefault("data_source", {})["data_hygiene"] = summarize_exhibition_hygiene(hygiene_audits)
+    report["data_source"]["enabled_modules"] = {"deep_probe_enabled": bool(deep_probe), "extended_enabled": bool(include_extended)}
+    return synthesize_exhibition_conclusions(report)
 
 
 # --------------------------------------------------------------------------- #
@@ -1305,6 +1505,10 @@ def main() -> None:
     parser.add_argument("--output", help="输出 JSON 路径；省略则打印到 stdout")
     parser.add_argument("--report-output", help="同时输出 HTML 报告（.html）与 Markdown 报告（.md）")
     parser.add_argument("--pdf-output", help="额外输出 PDF 报告（.pdf）；需要 Playwright + Chromium")
+    parser.add_argument("--probe-top", type=int, default=10, help="L4跨MCP穿透前N家目标/参展企业工商与招投标活跃度（默认10）")
+    parser.add_argument("--no-deep-probe", action="store_true", help="禁用L4跨企业/招投标MCP高活买家穿透（交付物自动隐藏对应板块）")
+    parser.add_argument("--basic-only", action="store_true", help="仅调用基础展会工具，不探测相似展会推荐接口（交付物自动隐藏相似展会板块）")
+    parser.add_argument("--no-deliverables", action="store_true", help="跳过生成参展日历 Excel 与排期日历看板 HTML")
     args = parser.parse_args()
 
     if not 1 <= args.page_size <= 50:
@@ -1325,7 +1529,12 @@ def main() -> None:
         parser.error("--fair-result-index 只能与 --fair-exhibitors 一起使用。")
 
     if args.dry_run:
-        payload = build_dry_run_payload(args.enterprise or "示例科技有限公司", args.keyword_type)
+        payload = build_dry_run_payload(
+            args.enterprise or "示例科技有限公司",
+            args.keyword_type,
+            deep_probe=not args.no_deep_probe,
+            include_extended=not args.basic_only,
+        )
     else:
         payload = build_payload(
             args.enterprise or "",
@@ -1339,15 +1548,27 @@ def main() -> None:
             fair_exhibitors=args.fair_exhibitors,
             fair_result_index=args.fair_result_index,
             max_pages=args.max_pages,
+            include_extended=not args.basic_only,
+            deep_probe=not args.no_deep_probe,
+            probe_top=max(0, args.probe_top),
         )
 
     payload = prepare_draft(payload)
+
+    if not args.no_deliverables:
+        deliv_dir = None
+        if args.report_output:
+            deliv_dir = pathlib.Path(args.report_output).expanduser().parent
+        elif args.output:
+            deliv_dir = pathlib.Path(args.output).expanduser().parent
+        if deliv_dir is not None:
+            generate_deliverables(payload, deliv_dir)
 
     if args.output:
         out = pathlib.Path(args.output).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json_dumps(payload, pretty=True), encoding="utf-8")
-        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run})
+        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run, "deliverables": payload.get("deliverables", [])})
     else:
         print_json(payload)
 
