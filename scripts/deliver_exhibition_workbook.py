@@ -211,14 +211,14 @@ def build_exhibition_workbook(payload: Mapping[str, Any], output_path: str | pat
 
     # Sheet 5 (Opt-in): L4 跨MCP高活买家与招采穿透 — hidden completely when --no-deep-probe
     if deep_on:
-        ws5 = wb.create_sheet("跨MCP高活买家穿透")
+        ws5 = wb.create_sheet("高活招采买家穿透(L4)")
         bp = forensics.get("buyer_probe") or {}
         probed_n = int(bp.get("probed_entities") or 0)
         hi_n = int(bp.get("high_activity_count") or 0)
         r = _banner(
             ws5,
             8,
-            f"{model['subject_name']} · L4 跨工商/招投标 MCP 高活买家与招采穿透",
+            f"{model['subject_name']} · L4 高活招采买家与招采深度穿透",
             f"已穿透 {probed_n} 家核心主体，识别高活招采买家 {hi_n} 家（工商底盘 + 招投标活跃度交叉核验）。",
         )
         lead_rows = [

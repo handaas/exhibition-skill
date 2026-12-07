@@ -304,7 +304,7 @@ def build_exhibition_forensics(
         l3_insights.append(f"未来排期命中 {len(upcoming_queue)} 场（90天内紧急筹备 {within_90} 场、90-180天规划 {within_180} 场）。")
     if deep_probe_enabled and buyer_probe["probed_entities"] > 0:
         l3_insights.append(
-            f"跨 MCP 穿透 {buyer_probe['probed_entities']} 家目标/参展主体，识别 {buyer_probe['high_activity_count']} 家高活跃招采买家。"
+            f"深度穿透 {buyer_probe['probed_entities']} 家目标/参展主体，识别 {buyer_probe['high_activity_count']} 家高活跃招采买家。"
         )
 
     return {

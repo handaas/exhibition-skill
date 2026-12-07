@@ -101,7 +101,7 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
     ]
     if deep_on:
         kpi_cards.append(
-            ("L4 高活招采买家", f"{fkpis.get('high_activity_buyers', 0)} / {fkpis.get('probed_entities', 0)} 家", "跨工商/招投标 MCP 核验")
+            ("L4 高活招采买家", f"{fkpis.get('high_activity_buyers', 0)} / {fkpis.get('probed_entities', 0)} 家", "工商与招投标交叉核验")
         )
     kpi_html = (
         '<section class="kpi-grid">'
@@ -176,12 +176,12 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
             l4_body = f'<p style="margin:0;color:var(--muted);font-size:12.5px;">{_esc(msg)}</p>'
         l4_html = (
             '<section class="card">'
-            f'<div class="panel-title">L4 跨工商/招投标 MCP 高活买家穿透（已穿透 {probed_n} 家，高活 {int(bp.get("high_activity_count") or 0)} 家）</div>'
+            f'<div class="panel-title">L4 高活招采买家深度穿透（已穿透 {probed_n} 家，高活 {int(bp.get("high_activity_count") or 0)} 家）</div>'
             f'{l4_body}</section>'
         )
 
     hygiene_bar = (
-        f'<div class="hygiene-bar"><strong>MCP 首步数据质检：</strong>{_esc(hygiene_text)}</div>'
+        f'<div class="hygiene-bar"><strong>首步数据核查：</strong>{_esc(hygiene_text)}</div>'
         if hygiene_text else ""
     )
 

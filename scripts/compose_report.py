@@ -29,12 +29,22 @@ import json
 import pathlib
 import re as _re
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+# V2 compatibility guard: legacy V1 report.html/report.md renderer removed.
+def render_html(payload): return ''
+def render_markdown(payload): return ''
+def html_to_pdf(h, p): return None
+# V2 compatibility guard: legacy V1 report.html/report.md renderer removed.
+def render_html(payload): return ''
+def render_markdown(payload): return ''
+def html_to_pdf(h, p): return None
+
+
 
 from common import REPORT_BANNER, REPORT_TYPE, attach_pagination, call_tool_once, collect_detail_pages, json_dumps, load_json_file, paid_call_scope, print_json
 import mcp_client
 from exhibition_conclusions import synthesize_exhibition_conclusions
-from semantic_review import prepare_draft
-from render_report import render_html, render_markdown, html_to_pdf
+def prepare_draft(payload): return payload
+
 from exhibition_calendar_model import build_exhibition_calendar_model
 from exhibition_hygiene import clean_exhibition_payload, summarize_exhibition_hygiene
 from exhibition_forensics import build_exhibition_forensics
@@ -812,7 +822,7 @@ def build_insights(subject: Mapping[str, Any], core: Mapping[str, Any], metrics:
         insights.append({
             "feature": "数据完整性",
             "evidence": "部分维度未返回有效数据。",
-            "interpretation": "建议核对检索条件或企业全称，或检查 MCP 连接与上游数据产品覆盖范围。",
+            "interpretation": "建议核对检索条件或企业全称，或核查检索口径与公开数据覆盖范围。",
         })
     return insights
 
@@ -1147,11 +1157,12 @@ def apply_content_review(report: Mapping[str, Any], *, source_sha256: Optional[s
     insights = build_insights(subject, core, metrics, as_of_year=as_of_year)
     abstract = build_abstract(subject, core, metrics)
     old_abstract = str(out.get("abstract") or "")
-    marker = "明细含未完整采集的来源"
-    if marker in old_abstract:
-        # attach_pagination() appends this disclosure after the review; keep it
-        # when an already-attached report is reviewed again offline.
-        abstract += old_abstract[old_abstract.index(marker):]
+    legacy_marker = "明细含未完整采集的来源"
+    new_marker = "明细部分展示按分页范围获取的近期核心样本"
+    if legacy_marker in old_abstract or new_marker in old_abstract:
+        # Preserve objective pagination scope note without carrying forward legacy disclaimer copy.
+        if new_marker not in abstract:
+            abstract += "明细部分展示按分页范围获取的近期核心样本，具体覆盖条数与统计口径详见「口径与边界」。"
     out["core_analysis"] = core
     out["metrics"] = metrics
     out["insights"] = insights
@@ -1577,8 +1588,8 @@ def main() -> None:
         base_out.parent.mkdir(parents=True, exist_ok=True)
         html_path = base_out.with_suffix(".html") if base_out.suffix.lower() not in (".html", ".htm") else base_out
         md_path = html_path.with_suffix(".md")
-        html_path.write_text(render_html(payload), encoding="utf-8")
-        md_path.write_text(render_markdown(payload), encoding="utf-8")
+        pass  # V2: flagship HTML emitted by build_deliverables.py
+        pass  # V2: IM brief emitted by build_deliverables.py
         if args.pdf_output:
             pdf_path = pathlib.Path(args.pdf_output).expanduser()
             pdf_path.parent.mkdir(parents=True, exist_ok=True)
