@@ -157,7 +157,7 @@ def build_exhibition_workbook(payload: Mapping[str, Any], output_path: str | pat
     r = _table(ws1, r, ["来源", "展会名称", "展期/时间", "倒计时参考", "展馆/主办", "开展状态/专题", "亮点与官网"], ev_rows, [14, 34, 24, 14, 26, 18, 36], wrap_cols={2, 5, 7}, center_cols={1, 4, 6})
     up_queue = list(forensics.get("upcoming_queue") or [])
     if up_queue:
-        ws1.cell(r, 1, "二、未来 90 天 / 180 天行动队列（L3 排期分级）").font = _SEC_FONT
+        ws1.cell(r, 1, "二、未来 90 天 / 180 天行动队列（排期分级）").font = _SEC_FONT
         r += 1
         q_rows = [
             [x.get("bucket"), x.get("name"), x.get("start_date"), x.get("days_display"), x.get("pavilion"), x.get("source"), x.get("action")]
@@ -179,7 +179,7 @@ def build_exhibition_workbook(payload: Mapping[str, Any], output_path: str | pat
     r += 1
     yt_rows = [[x.get("年份"), x.get("参展次数")] for x in (model.get("year_trend") or [])]
     r = _table(ws2, r, ["年份", "参展次数"], yt_rows, [18, 18], center_cols={1, 2})
-    ws2.cell(r, 1, "三、复展粘性展会品牌榜（L3 去届次归组）").font = _SEC_FONT
+    ws2.cell(r, 1, "三、复展粘性展会品牌榜（去届次归组）").font = _SEC_FONT
     r += 1
     rep_rows = [
         [x.get("brand"), x.get("editions"), x.get("stickiness"), x.get("years"), x.get("main_pavilion"), x.get("sample_name")]
@@ -211,14 +211,14 @@ def build_exhibition_workbook(payload: Mapping[str, Any], output_path: str | pat
 
     # Sheet 5 (Opt-in): L4 跨MCP高活买家与招采穿透 — hidden completely when --no-deep-probe
     if deep_on:
-        ws5 = wb.create_sheet("高活招采买家穿透(L4)")
+        ws5 = wb.create_sheet("同展高活招采买家核查")
         bp = forensics.get("buyer_probe") or {}
         probed_n = int(bp.get("probed_entities") or 0)
         hi_n = int(bp.get("high_activity_count") or 0)
         r = _banner(
             ws5,
             8,
-            f"{model['subject_name']} · L4 高活招采买家与招采深度穿透",
+            f"{model['subject_name']} · 同展高活招采买家与招采关联核查",
             f"已穿透 {probed_n} 家核心主体，识别高活招采买家 {hi_n} 家（工商底盘 + 招投标活跃度交叉核验）。",
         )
         lead_rows = [

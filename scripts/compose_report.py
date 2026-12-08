@@ -375,7 +375,7 @@ def build_caliber(subject: Mapping[str, Any], search_mode: bool) -> Dict[str, An
         label for key, label in dimension_labels.items()
         if scopes.get(key) and scopes.get(key) != "未请求"
     ]
-    limits = ["分页结果仅代表本次采集样本；上游总量不等于本次采集可见记录数。"]
+    limits = ["分页结果仅代表本次采集样本；公开记录总量不等于本次采集可见记录数。"]
     if scopes.get("exhibition") and scopes.get("exhibition") != "未请求":
         limits.append("关键词命中不保证每条记录都与主题直接相关，应结合报告中的逐条相关性标记复核。")
     if unsupported:
@@ -424,19 +424,33 @@ def _plain_text(value: Any, limit: int = 0) -> str:
 
 
 def _fair_status(item: Mapping[str, Any]) -> str:
-    """Render isOpen as an upstream flag without pretending it is an event status."""
-    v = item.get("isOpen")
-    if v is None:
-        return "-"
-    try:
-        return f"{int(v)}（上游开放标记，未说明含义）"
-    except (TypeError, ValueError):
-        return f"{_text(v)}（上游开放标记，未说明含义）"
+    """Derive human-readable schedule phase strictly from exhibition begin/end dates."""
+    b_raw = _text(item.get("fairBeginTime") or item.get("beginTime"))[:10]
+    e_raw = _text(item.get("fairEndTime") or item.get("endTime"))[:10]
+    today = dt.date.today()
+    def _pd(s: str) -> Optional[dt.date]:
+        m = _re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", s or "")
+        if not m:
+            return None
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    bd, ed = _pd(b_raw), _pd(e_raw)
+    if ed and ed < today:
+        return "已结束"
+    if bd and bd > today:
+        return "即将开展"
+    if bd and ((ed and bd <= today <= ed) or (not ed and bd == today)):
+        return "举办中"
+    if bd and bd < today:
+        return "已结束"
+    return "日期待定"
 
 
 def _participation_rows(payload: Any, search_keyword: Optional[str] = None) -> List[Dict[str, Any]]:
     """participation/exhibition share fields: fairName/fairBeginTime/fairEndTime/
-    fairPavilion/fairDesc/isOpen. We render date range, venue, upstream flag, and
+    fairPavilion/fairDesc. We render date range, venue, schedule phase, and
     a plain-text highlight (fairDesc, truncated)."""
     rows: List[Dict[str, Any]] = []
     for item in _first_list(payload):
@@ -447,7 +461,7 @@ def _participation_rows(payload: Any, search_keyword: Optional[str] = None) -> L
             "展会名称": _text(item.get("fairName")) or "-",
             "展会日期": _fair_date_range(item),
             "展馆": _text(item.get("fairPavilion")) or "-",
-            "上游开放标记": _fair_status(item),
+            "排期状态": _fair_status(item),
             "展会亮点": _plain_text(item.get("fairDesc"), limit=120) or "-",
         }
         if search_keyword:
@@ -516,25 +530,25 @@ def build_core_analysis(
 
     sections: List[Dict[str, Any]] = []
     if participation_rows or participation_total is not None:
-        sections.append({"key": "participation", "title": "展会参与", "kind": "table", "note": (f"上游总量 {participation_total} 条；本次采集展示 {len(participation_rows)} 条" if participation_total is not None else f"本次采集展示 {len(participation_rows)} 条；上游未返回总量"), "columns": [("展会名称", "展会名称"), ("展会日期", "展会日期"), ("展馆", "展馆"), ("上游开放标记", "上游开放标记"), ("展会亮点", "展会亮点")]})
+        sections.append({"key": "participation", "title": "展会参与", "kind": "table", "note": (f"公开记录总量 {participation_total} 条；本次采集展示 {len(participation_rows)} 条" if participation_total is not None else f"本次采集展示 {len(participation_rows)} 条"), "columns": [("展会名称", "展会名称"), ("展会日期", "展会日期"), ("展馆", "展馆"), ("排期状态", "排期状态"), ("展会亮点", "展会亮点")]})
     if pavilion_dist_rows:
         sections.append({"key": "pavilion_dist", "title": "参展展馆分布", "kind": "bar", "note": "仅按本次采集展示样本聚合，不代表上游全量分布", "chart": {"name": "展馆", "value": "参展次数", "orient": "h"}, "columns": [("展馆", "展馆"), ("参展次数", "参展次数")]})
     if year_trend_rows:
         sections.append({"key": "year_trend", "title": "参展年度趋势", "kind": "line", "note": "仅按本次采集展示样本统计，不代表全量年度趋势", "chart": {"x": "年份", "y": "参展次数", "area": True}, "columns": [("年份", "年份"), ("参展次数", "参展次数")]})
     if venue_rows or venue_total is not None:
-        sections.append({"key": "venue", "title": "展馆查询", "kind": "table", "note": (f"上游总量 {venue_total} 条；本次采集展示 {len(venue_rows)} 条" if venue_total is not None else f"本次采集展示 {len(venue_rows)} 条；上游未返回总量"), "columns": [("展馆名称", "展馆名称"), ("所在区域", "所在区域"), ("地址", "地址"), ("展馆面积", "展馆面积"), ("展厅数量", "展厅数量")]})
+        sections.append({"key": "venue", "title": "展馆查询", "kind": "table", "note": (f"公开记录总量 {venue_total} 条；本次采集展示 {len(venue_rows)} 条" if venue_total is not None else f"本次采集展示 {len(venue_rows)} 条；公开记录未返回总量"), "columns": [("展馆名称", "展馆名称"), ("所在区域", "所在区域"), ("地址", "地址"), ("展馆面积", "展馆面积"), ("展厅数量", "展厅数量")]})
     if exhibition_rows or exhibition_total is not None:
-        exhibition_note = (f"上游总量 {exhibition_total} 条；本次采集展示 {len(exhibition_rows)} 条" if exhibition_total is not None else f"本次采集展示 {len(exhibition_rows)} 条；上游未返回总量")
-        exhibition_columns = [("展会ID", "展会ID"), ("展会名称", "展会名称"), ("展会日期", "展会日期"), ("展馆", "展馆"), ("上游开放标记", "上游开放标记"), ("展会亮点", "展会亮点")]
+        exhibition_note = (f"公开记录总量 {exhibition_total} 条；本次采集展示 {len(exhibition_rows)} 条" if exhibition_total is not None else f"本次采集展示 {len(exhibition_rows)} 条；公开记录未返回总量")
+        exhibition_columns = [("展会ID", "展会ID"), ("展会名称", "展会名称"), ("展会日期", "展会日期"), ("展馆", "展馆"), ("排期状态", "排期状态"), ("展会亮点", "展会亮点")]
         if search_keyword:
             related = sum(1 for row in exhibition_rows if row.get("关键词相关性") in {"名称命中", "简介命中"})
             exhibition_note += f"；可见字段直接命中关键词 {related} 条，其他记录保留并标为待核"
             exhibition_columns.append(("关键词相关性", "关键词相关性"))
         sections.append({"key": "exhibition", "title": "展会查询", "kind": "table", "note": exhibition_note, "columns": exhibition_columns})
     if exhibitor_rows or exhibitor_total is not None:
-        sections.append({"key": "exhibitor", "title": "展商查询", "kind": "table", "note": (f"上游总量 {exhibitor_total} 条；本次采集展示 {len(exhibitor_rows)} 条" if exhibitor_total is not None else f"本次采集展示 {len(exhibitor_rows)} 条；上游未返回总量"), "columns": [("展商名称", "展商名称"), ("参展展会", "参展展会"), ("所属行业", "所属行业"), ("展会区域", "展会区域"), ("展位号", "展位号")]})
+        sections.append({"key": "exhibitor", "title": "展商查询", "kind": "table", "note": (f"公开记录总量 {exhibitor_total} 条；本次采集展示 {len(exhibitor_rows)} 条" if exhibitor_total is not None else f"本次采集展示 {len(exhibitor_rows)} 条；公开记录未返回总量"), "columns": [("展商名称", "展商名称"), ("参展展会", "参展展会"), ("所属行业", "所属行业"), ("展会区域", "展会区域"), ("展位号", "展位号")]})
     if fair_exhibitor_rows or fair_exhibitors_total is not None:
-        sections.append({"key": "fair_exhibitors", "title": "指定展会参展企业", "kind": "table", "note": (f"上游总量 {fair_exhibitors_total} 家；本次采集展示 {len(fair_exhibitor_rows)} 家" if fair_exhibitors_total is not None else f"本次采集展示 {len(fair_exhibitor_rows)} 家；上游未返回总量"), "columns": [("企业名称", "企业名称"), ("企业ID", "企业ID")]})
+        sections.append({"key": "fair_exhibitors", "title": "指定展会参展企业", "kind": "table", "note": (f"公开记录总量 {fair_exhibitors_total} 家；本次采集展示 {len(fair_exhibitor_rows)} 家" if fair_exhibitors_total is not None else f"本次采集展示 {len(fair_exhibitor_rows)} 家；公开记录未返回总量"), "columns": [("企业名称", "企业名称"), ("企业ID", "企业ID")]})
 
     return {
         "sections": sections,
@@ -735,7 +749,7 @@ def build_insights(subject: Mapping[str, Any], core: Mapping[str, Any], metrics:
             insights.append({
                 "feature": "展商查询返回",
                 "evidence": f"上游报告展商查询总量 {exhibitor_total} 家。",
-                "interpretation": "该数值仅说明筛选条件下的上游返回规模，不等同于行业竞争强度、生态规模或完整企业清单。",
+                "interpretation": "该数值仅说明筛选条件下的公开登记记录规模，不等同于行业竞争强度、生态规模或完整企业清单。",
             })
         if venue_total:
             insights.append({
@@ -804,19 +818,19 @@ def build_insights(subject: Mapping[str, Any], core: Mapping[str, Any], metrics:
                     "evidence": "；".join(parts) + "。",
                     "interpretation": "本次展示样本不足以证明企业全量参展趋势；年度不连续或样本过少时，不做同比与预算推断。",
                 })
-        # 开展状态分布
+        # 开展状态分布（严格基于展会起止日期推算）
         if participation:
             status_counts: Dict[str, int] = {}
             for r in participation:
-                v = r.get("上游开放标记")
+                v = r.get("排期状态")
                 if v and v != "-":
                     status_counts[v] = status_counts.get(v, 0) + 1
             if status_counts:
                 top_status = sorted(status_counts.items(), key=lambda kv: kv[1], reverse=True)[0]
                 insights.append({
-                    "feature": "上游开放标记",
-                    "evidence": f"主要标记为“{top_status[0]}”（{top_status[1]} / {len(participation)}）。",
-                    "interpretation": "该字段仅原样呈现上游开放标记，不用于推断当前时间状态；应以实际起止日期另行核验。",
+                    "feature": "展会排期状态分布",
+                    "evidence": f"按展会起止日期核对，当前样本中“{top_status[0]}”占比最高（{top_status[1]} / {len(participation)} 场）。",
+                    "interpretation": "排期状态严格依据展会起止日期与当前日期比对得出，不依赖未说明含义的接口布尔标记。",
                 })
     if not insights:
         insights.append({
@@ -1027,17 +1041,18 @@ _REVIEW_METRIC_LABELS = {
 
 
 def _review_participation_rows(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Normalise old rows: flag is not an event status; strip HTML from snippets."""
+    """Normalise old rows: convert legacy status flags into date-derived schedule phase; strip HTML."""
     out: List[Dict[str, Any]] = []
     for raw in rows:
         if not isinstance(raw, dict):
             continue
         row = dict(raw)
-        if "状态" in row and "上游开放标记" not in row:
-            value = _text(row.pop("状态"))
-            if value.startswith("上游开放标记="):
-                value = value.split("=", 1)[1]
-            row["上游开放标记"] = f"{value}（上游开放标记，未说明含义）" if value and value != "-" else "-"
+        row.pop("上游开放标记", None)
+        row.pop("状态", None)
+        if "排期状态" not in row:
+            dr = _text(row.get("展会日期"))
+            parts = _re.findall(r"\d{4}-\d{1,2}-\d{1,2}", dr)
+            row["排期状态"] = _fair_status({"fairBeginTime": parts[0] if parts else "", "fairEndTime": parts[-1] if len(parts) > 1 else ""})
         if row.get("展会亮点") and row.get("展会亮点") != "-":
             row["展会亮点"] = _plain_text(row.get("展会亮点")) or "-"
         out.append(row)
@@ -1068,8 +1083,8 @@ def _review_core_rows(core: Mapping[str, Any], keyword: str) -> Dict[str, Any]:
             spec = dict(spec)
             columns = []
             for col in spec.get("columns") or []:
-                if isinstance(col, (list, tuple)) and len(col) == 2 and col[0] == "状态":
-                    columns.append(("上游开放标记", "上游开放标记"))
+                if isinstance(col, (list, tuple)) and len(col) == 2 and col[0] in ("状态", "上游开放标记"):
+                    columns.append(("排期状态", "排期状态"))
                 else:
                     columns.append(col)
             spec["columns"] = columns
@@ -1290,17 +1305,30 @@ def build_payload(
     }
     core = build_core_analysis(participation, venue, exhibition, exhibitor, search_keyword=search_keyword)
     similar_raw = None
-    sim_kw = search_keyword or (
-        str((core.get("participation") or [{}])[0].get("展会名称") or "")
-        if isinstance(core.get("participation"), list) and core.get("participation")
-        else ""
-    )
+    top_part = (core.get("participation") or [{}])[0] if isinstance(core.get("participation"), list) and core.get("participation") else {}
+    sim_kw = search_keyword or str(top_part.get("展会名称") or "")
     if include_extended and sim_kw and sim_kw != "-" and T_SIMILAR in _available_tool_names():
-        similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": sim_kw, "pageIndex": 1, "pageSize": min(max(page_size, 1), 50)})
-        if not _is_api_error(similar_raw):
+        similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": sim_kw, "pageIndex": 1, "pageSize": min(max(page_size, 20), 50)})
+        if _is_api_error(similar_raw) or not _first_list(similar_raw):
+            short_kw = _re.sub(r"第[一二三四五六七八九十百\d]+届|\d{4}年?", "", sim_kw).strip()
+            short_kw = _re.sub(r"(?:国际)?(?:博览会|展览会|交易会|展示会|峰会|大会)$", "", short_kw).strip()
+            if short_kw and short_kw != sim_kw and len(short_kw) >= 2:
+                similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": short_kw, "pageIndex": 1, "pageSize": min(max(page_size, 20), 50)})
+        if similar_raw is not None and not _is_api_error(similar_raw):
             similar_raw, h_sim = clean_exhibition_payload(similar_raw, dataset="相似展会", kind="fair")
             hygiene_audits.append(h_sim)
             core["similar_exhibitions"] = [r for r in _first_list(similar_raw) if isinstance(r, dict)]
+    # In enterprise mode, auto-fetch co-exhibitors from the enterprise's representative exhibition so buyer/exhibitor sheets are populated
+    if include_extended and not core.get("fair_exhibitors") and not core.get("exhibitor") and T_FAIR_EXHIBITORS in _available_tool_names():
+        for p_row in (core.get("participation") or [])[:3]:
+            fid = str(p_row.get("展会ID") or "").strip()
+            if fid and fid != "-":
+                fe_raw = _safe_call(T_FAIR_EXHIBITORS, {"matchKeyword": fid, "pageIndex": 1, "pageSize": min(max(page_size, 30), 50)})
+                if isinstance(fe_raw, dict) and not _is_api_error(fe_raw):
+                    fe_list = _fair_exhibitor_rows(fe_raw)
+                    if fe_list:
+                        core["fair_exhibitors"] = fe_list
+                        break
     data_hygiene = summarize_exhibition_hygiene(hygiene_audits)
     metrics = build_metrics(participation, venue, exhibition, exhibitor)
     # --- Enterprise profile enrichment (from fuzzy_search) ---
@@ -1516,8 +1544,8 @@ def main() -> None:
     parser.add_argument("--output", help="输出 JSON 路径；省略则打印到 stdout")
     parser.add_argument("--report-output", help="同时输出 HTML 报告（.html）与 Markdown 报告（.md）")
     parser.add_argument("--pdf-output", help="额外输出 PDF 报告（.pdf）；需要 Playwright + Chromium")
-    parser.add_argument("--probe-top", type=int, default=10, help="L4跨MCP穿透前N家目标/参展企业工商与招投标活跃度（默认10）")
-    parser.add_argument("--no-deep-probe", action="store_true", help="禁用L4跨企业/招投标MCP高活买家穿透（交付物自动隐藏对应板块）")
+    parser.add_argument("--probe-top", type=int, default=10, help="核查前N家目标/参展企业工商与招投标活跃度上限（默认10）")
+    parser.add_argument("--no-deep-probe", action="store_true", help="禁用同展高活招采买家关联核查（交付物自动省略对应板块）")
     parser.add_argument("--basic-only", action="store_true", help="仅调用基础展会工具，不探测相似展会推荐接口（交付物自动隐藏相似展会板块）")
     parser.add_argument("--no-deliverables", action="store_true", help="跳过生成参展日历 Excel 与排期日历看板 HTML")
     args = parser.parse_args()

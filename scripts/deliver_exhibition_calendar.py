@@ -101,7 +101,7 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
     ]
     if deep_on:
         kpi_cards.append(
-            ("L4 高活招采买家", f"{fkpis.get('high_activity_buyers', 0)} / {fkpis.get('probed_entities', 0)} 家", "工商与招投标交叉核验")
+            ("同展高活招采买家", f"{fkpis.get('high_activity_buyers', 0)} / {fkpis.get('probed_entities', 0)} 家", "工商与招投标交叉核验")
         )
     kpi_html = (
         '<section class="kpi-grid">'
@@ -144,9 +144,27 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
         )
         l3_parts.append(
             '<section class="card">'
-            f'<div class="panel-title">L3 复展粘性展会品牌矩阵（识别 {len(rep_list)} 个展会品牌）</div>'
+            f'<div class="panel-title">复展粘性展会品牌矩阵（识别 {len(rep_list)} 个展会品牌）</div>'
             '<div style="overflow-x:auto;"><table><thead><tr><th>归一化品牌</th><th>参展届次</th><th>粘性评级</th><th>覆盖年份</th><th>主要展馆</th></tr></thead>'
             f'<tbody>{r_trs}</tbody></table></div></section>'
+        )
+    fair_exh = [
+        x for x in (core.get("fair_exhibitors") or model.get("exhibitors") or [])
+        if isinstance(x, Mapping)
+    ]
+    if fair_exh:
+        sel_fair = str(((payload.get("subject") or {}).get("selected_fair") or {}).get("name") or model.get("subject_name") or "").strip()
+        exh_trs = "".join(
+            f'<tr><td><strong>{_esc(x.get("企业名称") or x.get("enterprise") or x.get("name") or "-")}</strong></td>'
+            f'<td><code>{_esc(x.get("企业ID") or x.get("nameId") or x.get("id") or "-")}</code></td></tr>'
+            for x in fair_exh[:50]
+        )
+        title_suffix = f"（{_esc(sel_fair)} · 共 {len(fair_exh)} 家）" if sel_fair else f"（共 {len(fair_exh)} 家）"
+        l3_parts.append(
+            '<section class="card">'
+            f'<div class="panel-title">参展企业与获客名录{title_suffix}</div>'
+            '<div style="overflow-x:auto;"><table><thead><tr><th>参展企业名称</th><th>主体标识</th></tr></thead>'
+            f'<tbody>{exh_trs}</tbody></table></div></section>'
         )
     l3_html = "".join(l3_parts)
 
@@ -176,7 +194,7 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
             l4_body = f'<p style="margin:0;color:var(--muted);font-size:12.5px;">{_esc(msg)}</p>'
         l4_html = (
             '<section class="card">'
-            f'<div class="panel-title">L4 高活招采买家深度穿透（已穿透 {probed_n} 家，高活 {int(bp.get("high_activity_count") or 0)} 家）</div>'
+            f'<div class="panel-title">同展高活招采买家关联核查（已核查 {probed_n} 家，高活 {int(bp.get("high_activity_count") or 0)} 家）</div>'
             f'{l4_body}</section>'
         )
 

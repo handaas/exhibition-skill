@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 import pathlib
@@ -362,14 +363,15 @@ def _pick_candidates(target_enterprise: str, exhibitors: Sequence[Mapping[str, A
         seen.add(n)
         out.append({"name": n, "source_role": role})
 
-    if target_enterprise and target_enterprise != "-":
-        _add(target_enterprise, "目标主体")
+    target_norm = re.sub(r"[\s()（）·\-]+", "", _text(target_enterprise)).casefold() if target_enterprise and target_enterprise != "-" else ""
     for item in exhibitors:
         if len(out) >= max_entities:
             break
         if not isinstance(item, Mapping):
             continue
         nm = _text(item.get("企业名称") or item.get("name") or item.get("entName") or item.get("enterpriseName"))
+        if target_norm and re.sub(r"[\s()（）·\-]+", "", nm).casefold() == target_norm:
+            continue
         _add(nm, "同展/检索展商")
     return out[:max_entities]
 

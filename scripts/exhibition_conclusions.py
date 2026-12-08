@@ -105,7 +105,7 @@ def _pagination_gate(report: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _detail_conf(sample_n: int, gate: Mapping[str, Any], *, is_stats: bool = False, is_l4: bool = False) -> Tuple[str, float]:
     if is_l4:
-        return "高置信(跨源核验)", 1.0
+        return "高置信(多维交叉核对)", 1.0
     if is_stats:
         return "高置信(全量统计)", 0.95
     trunc = gate.get("truncated") or []
@@ -113,7 +113,7 @@ def _detail_conf(sample_n: int, gate: Mapping[str, Any], *, is_stats: bool = Fal
         return f"中置信(样本{sample_n}条)", 0.85
     if trunc and sample_n > 0:
         lbl, f, t = trunc[0]
-        return f"样本观察({f}/{t}条，建议--max-pages 5)", 0.68
+        return f"样本观察({f}/{t}条，可扩样复核)", 0.68
     if sample_n > 0:
         return f"样本观察(样本{sample_n}条)", 0.72
     return "线索观察(待补采)", 0.60
@@ -216,7 +216,7 @@ def _apply_conclusions(
             extra_bits.append(consolidated_limit_note)
         if gate["small_truncated"]:
             lbl, f, t = gate["truncated"][0]
-            gate_txt = f"采样边界提示：{lbl}当前仅采集 {f}/{t} 条，明细级规律标注为「样本观察」，如需全量统计请使用 --max-pages 5 或更高预算。"
+            gate_txt = f"采样边界提示：{lbl}当前仅采集 {f}/{t} 条，明细级规律标注为「样本观察」，如需全量统计可扩大分页采样范围复核。"
             if "采样边界提示" not in str(caliber.get("limit") or ""):
                 extra_bits.append(gate_txt)
         if extra_bits:
@@ -236,7 +236,7 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if uq:
         conf, cs = _detail_conf(len(uq), gate)
         out.append(_mk(
-            "高关注", conf, cs, "L3近期即将开展倒计时",
+            "高关注", conf, cs, "近期即将开展倒计时",
             f"捕获 {len(uq)} 场即将开展的目标展会（最近：{uq[0].get('name') or uq[0].get('exhibition')}，{uq[0].get('start_date', '-')}）",
             f"举办地/展馆：{uq[0].get('city') or uq[0].get('venue') or '-'}",
             "立即锁定期前邀约与展位拜访排期，提前对接参展负责人",
@@ -249,22 +249,23 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
         r_name = r0.get("brand") or r0.get("sample_name") or r0.get("main_pavilion") or "-"
         conf, cs = _detail_conf(len(rep), gate)
         out.append(_mk(
-            "核心发现", conf, cs, "L3参展节奏与展馆集中度",
+            "核心发现", conf, cs, "参展节奏与展馆集中度",
             f"年度峰值 {','.join(cad.get('peak_years') or ['-'])} 年（{cad.get('peak_count', 0)} 场），展馆 CR3 {fk.get('pavilion_cr3', '-')}；代表展会「{r_name}」（{r0.get('main_pavilion', '-')}）",
             f"样本共收录 {len(rep)} 项历史展会记录（重复品牌 {fk.get('repeat_brands', 0)} 个）",
-            "围绕常驻核心展馆与连续参展行业展提前 60 天启动展前约见，若需看多年复展趋势建议 --max-pages 5",
+            "围绕常驻核心展馆与连续参展行业展提前 60 天启动展前约见，如需分析更长年度复展趋势可扩大分页采样范围",
         ))
 
     bp = f.get("buyer_probe") or {}
     if f.get("deep_probe_enabled") and isinstance(bp, Mapping) and (bp.get("buyer_leads") or bp.get("probed_entities")):
         leads = bp.get("buyer_leads") or []
-        conf, cs = _detail_conf(len(leads), gate, is_l4=True)
-        out.append(_mk(
-            "核心发现", conf, cs, "L4同展高活买家/展商穿透",
-            f"跨源穿透 {bp.get('probed_entities', len(leads))} 家展会主体，识别高活跃主体 {bp.get('high_activity_count', 0)} 家（首家：{leads[0].get('enterprise', '-') if leads else '-'}）",
-            "联动工商规模与标讯活跃度筛选优先约见名单",
-            "优先约见具备高注册资本与招采记录的同展展商/买家，提升线下展会 ROI",
-        ))
+        if leads:
+            conf, cs = _detail_conf(len(leads), gate, is_l4=True)
+            out.append(_mk(
+                "核心发现", conf, cs, "同展活跃展商与招采买家核查",
+                f"核查 {bp.get('probed_entities', len(leads))} 家同展关联主体，识别招采活跃主体 {bp.get('high_activity_count', 0)} 家（首家：{leads[0].get('enterprise', '-')}）",
+                "联动工商规模与公开招采记录筛选展前优先约见名单（已自动排除查询主体自身）",
+                "优先约见具备高注册资本与招采记录的同展展商及买家，提升线下展会对接效率",
+            ))
     return out
 
 
