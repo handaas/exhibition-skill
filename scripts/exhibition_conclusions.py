@@ -238,7 +238,7 @@ def _extract_findings(report: Mapping[str, Any]) -> List[Dict[str, Any]]:
         out.append(_mk(
             "高关注", conf, cs, "近期即将开展倒计时",
             f"捕获 {len(uq)} 场即将开展的目标展会（最近：{uq[0].get('name') or uq[0].get('exhibition')}，{uq[0].get('start_date', '-')}）",
-            f"举办地/展馆：{uq[0].get('city') or uq[0].get('venue') or '-'}",
+            f"举办地/展馆：{uq[0].get('pavilion') or uq[0].get('city') or uq[0].get('venue') or '-'}",
             "立即锁定期前邀约与展位拜访排期，提前对接参展负责人",
         ))
 

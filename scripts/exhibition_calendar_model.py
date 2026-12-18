@@ -10,6 +10,19 @@ from typing import Any, Dict, List, Mapping, Optional
 def _s(v: Any, default: str = "-") -> str:
     if v in (None, "", [], {}):
         return default
+    if isinstance(v, list):
+        parts: List[str] = []
+        for item in v:
+            if isinstance(item, Mapping):
+                nm = item.get("name") or item.get("label") or item.get("value")
+                if nm:
+                    parts.append(" ".join(str(nm).split()))
+            elif item not in (None, "", [], {}):
+                parts.append(" ".join(str(item).split()))
+        return "、".join(parts) if parts else default
+    if isinstance(v, Mapping):
+        nm = v.get("name") or v.get("label") or v.get("value")
+        return " ".join(str(nm).split()) if nm else default
     t = " ".join(str(v).split())
     return t or default
 

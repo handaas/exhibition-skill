@@ -20,6 +20,19 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 def _s(v: Any, default: str = "-") -> str:
     if v in (None, "", [], {}):
         return default
+    if isinstance(v, list):
+        parts: List[str] = []
+        for item in v:
+            if isinstance(item, Mapping):
+                nm = item.get("name") or item.get("label") or item.get("value")
+                if nm:
+                    parts.append(" ".join(str(nm).split()))
+            elif item not in (None, "", [], {}):
+                parts.append(" ".join(str(item).split()))
+        return "、".join(parts) if parts else default
+    if isinstance(v, Mapping):
+        nm = v.get("name") or v.get("label") or v.get("value")
+        return " ".join(str(nm).split()) if nm else default
     t = " ".join(str(v).split())
     return t or default
 
@@ -163,8 +176,10 @@ def build_exhibition_forensics(
     all_fairs = part + exh
     if not year_counts:
         for r in all_fairs:
+            if r.get("_placeholder_date"):
+                continue
             d = _parse_date(r.get("_norm_begin_date") or r.get("展会日期") or r.get("fairBeginTime"))
-            if d:
+            if d and not (d.year == 2000 and d.month == 1 and d.day == 1):
                 year_counts[str(d.year)] += 1
 
     cadence_rows = [{"year": y, "count": year_counts[y]} for y in sorted(year_counts)]
@@ -211,7 +226,9 @@ def build_exhibition_forensics(
         bk = _brand_key(nm)
         if not bk:
             continue
-        d = _parse_date(r.get("_norm_begin_date") or r.get("展会日期") or r.get("fairBeginTime"))
+        d = None if r.get("_placeholder_date") else _parse_date(r.get("_norm_begin_date") or r.get("展会日期") or r.get("fairBeginTime"))
+        if d and d.year == 2000 and d.month == 1 and d.day == 1:
+            d = None
         brand_groups[bk].append({
             "name": nm,
             "year": str(d.year) if d else "-",

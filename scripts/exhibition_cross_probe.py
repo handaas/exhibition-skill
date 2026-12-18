@@ -19,6 +19,8 @@ import pathlib
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from mcp_server_wrapper import local_stdio_env
+
 
 # 单 MCP 闭环配置：生产环境严格仅连接当前 Skill 专属 MCP 服务（exhibition-mcp-server）；
 # 仅在研发测试阶段显式设置 HANDAAS_ALLOW_EXPERIMENTAL_CROSS_MCP=1 时才允许跨源实验探查。
@@ -95,13 +97,8 @@ def _get_connection(domain: str = "own") -> Optional[Dict[str, str]]:
     return _get_experimental_connection(domain)
 
 
-def _resolve_wrapper_path() -> Optional[pathlib.Path]:
-    here = pathlib.Path(__file__).resolve()
-    for base in (here.parents[1], here.parents[2] if len(here.parents) > 2 else here.parents[1]):
-        cand = base / "assets" / "mcp_server_wrapper.py"
-        if cand.is_file():
-            return cand
-    return None
+def _resolve_wrapper_path() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parent / "mcp_server_wrapper.py"
 
 def _sys_exec() -> str:
     py = os.environ.get("HANDAAS_MCP_PYTHON", "").strip()
@@ -198,6 +195,7 @@ DEFAULT_PRODUCT_QPS = 5.0
 
 _TOOL_PRODUCT_IDS: Dict[str, tuple[str, ...]] = {
     "exhibition_bigdata_bidding_info": ("66bf124bf134a4c21b4fc2fa",),
+    "exhibition_bigdata_fuzzy_search": ("675cea1f0e009a9ea37edaa1",),
 }
 
 
@@ -301,13 +299,14 @@ class _SiblingClient:
             if conn["mode"] == "remote":
                 import httpx
                 from mcp.client.streamable_http import streamable_http_client
+                from mcp_client import _make_sse_safe_http_client
 
                 headers: Dict[str, str] = {}
                 tok = conn.get("token", "")
                 if tok and "token=" not in conn["url"]:
                     headers["Authorization"] = f"Bearer {tok}"
                 hc = await self._stack.enter_async_context(
-                    httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(60, read=120), follow_redirects=True)
+                    _make_sse_safe_http_client(httpx, headers=headers, timeout=httpx.Timeout(60, read=120), follow_redirects=True)
                 )
                 streams = await self._stack.enter_async_context(streamable_http_client(url=conn["url"], http_client=hc))
                 r, w, *_ = streams
@@ -317,8 +316,8 @@ class _SiblingClient:
                 spath = pathlib.Path(conn["server_path"])
                 cwd = str(spath.resolve().parents[1])
                 wp = _resolve_wrapper_path()
-                wrapper_args = [str(wp), str(spath)] if wp else [str(spath), "stdio"]
-                params = StdioServerParameters(command=_sys_exec(), args=wrapper_args, env=None, cwd=cwd)
+                wrapper_args = [str(wp), str(spath)]
+                params = StdioServerParameters(command=_sys_exec(), args=wrapper_args, env=local_stdio_env(), cwd=cwd)
                 streams = await self._stack.enter_async_context(stdio_client(params))
                 r, w, *_ = streams
             session = await self._stack.enter_async_context(ClientSession(r, w))
@@ -369,7 +368,11 @@ def _pick_candidates(target_enterprise: str, exhibitors: Sequence[Mapping[str, A
             break
         if not isinstance(item, Mapping):
             continue
-        nm = _text(item.get("企业名称") or item.get("name") or item.get("entName") or item.get("enterpriseName"))
+        nm = _text(
+            (item.get("enterprise_info") or {}).get("name") if isinstance(item.get("enterprise_info"), Mapping) else ""
+        ) or _text(
+            item.get("企业名称") or item.get("展商名称") or item.get("name") or item.get("entName") or item.get("enterpriseName")
+        )
         if target_norm and re.sub(r"[\s()（）·\-]+", "", nm).casefold() == target_norm:
             continue
         _add(nm, "同展/检索展商")
@@ -383,22 +386,40 @@ async def _probe_async(candidates: Sequence[Mapping[str, str]]) -> Dict[str, Any
     async with _SiblingClient(["own"]) as cli:
         async def _one(cand: Mapping[str, str]) -> Dict[str, Any]:
             nm = cand["name"]
-            base_res, bid_res = await asyncio.gather(
-                cli.call("enterprise", "enterprise_get_enterprise_base_info", {"keyword": nm}),
-                cli.call("bidding", "exhibition_bigdata_bidding_info", {"matchKeyword": nm, "keywordType": "name", "pageIndex": 1, "pageSize": 10}),
+            fuzzy_res, bid_res = await asyncio.gather(
+                cli.call("own", "exhibition_bigdata_fuzzy_search", {"matchKeyword": nm, "pageIndex": 1, "pageSize": 3}),
+                cli.call("own", "exhibition_bigdata_bidding_info", {"matchKeyword": nm, "keywordType": "name", "pageIndex": 1, "pageSize": 10}),
             )
-            if _is_err(base_res):
-                errors.append(f"工商基础探测失败({nm}): {base_res.get('_error')}")
+            if _is_err(fuzzy_res):
+                errors.append(f"主体工商核查失败({nm}): {fuzzy_res.get('_error')}")
             if _is_err(bid_res):
                 errors.append(f"招投标探测失败({nm}): {bid_res.get('_error')}")
 
-            base = _as_result(base_res) if not _is_err(base_res) else {}
-            if not isinstance(base, Mapping):
-                base = {}
+            fuzzy_list = _first_list(fuzzy_res) if not _is_err(fuzzy_res) else []
+            base: Mapping[str, Any] = {}
+            for rec in fuzzy_list:
+                if _text(rec.get("name")) == nm:
+                    base = rec
+                    break
+            if not base and fuzzy_list:
+                base = fuzzy_list[0]
+
             status = _text(base.get("operStatus") or base.get("status")) or "-"
-            industry = _text(base.get("industry") or base.get("industryName") or base.get("enterpriseIndustry")) or "-"
-            reg_cap = _text(base.get("regCapital") or base.get("regCapitalValue")) or "-"
+            industry = _text(base.get("enterpriseType") or base.get("industry") or base.get("industryName")) or "-"
+            reg_val = base.get("regCapitalValue")
+            reg_coin = _text(base.get("regCapitalCoinType"))
+            if isinstance(reg_val, (int, float)) and reg_val > 0:
+                if reg_val >= 1e8:
+                    reg_cap = f"{reg_val / 1e8:.2f}亿{reg_coin}"
+                elif reg_val >= 1e4:
+                    reg_cap = f"{reg_val / 1e4:.0f}万{reg_coin}"
+                else:
+                    reg_cap = f"{reg_val:.0f}{reg_coin}"
+            else:
+                reg_cap = _text(base.get("regCapital") or base.get("regCapitalValue")) or "-"
             addr = _text(base.get("address") or base.get("addressValue") or base.get("city"), limit=36) or "-"
+            found_time = _text(base.get("foundTime"), limit=10) or "-"
+            annual_turnover = _text(base.get("annualTurnover")) or "-"
 
             bid_items = _first_list(bid_res) if not _is_err(bid_res) else []
             bid_total = _extract_total(bid_res, bid_items) if not _is_err(bid_res) else 0
@@ -410,15 +431,15 @@ async def _probe_async(candidates: Sequence[Mapping[str, str]]) -> Dict[str, Any
                 role = _text(b.get("role") or b.get("infoType"))
                 if any(k in role for k in ("采购", "招标")):
                     buyer_cnt += 1
-                if "中标" in role:
+                if "中标" in role or "候选" in role:
                     winner_cnt += 1
                 if latest_title == "-":
                     latest_title = _text(b.get("title") or b.get("projectName"), limit=42) or "-"
-                    latest_date = _text(b.get("biddingPublishTime") or b.get("publishTime"), limit=10) or "-"
+                    latest_date = _text(b.get("publishDate") or b.get("biddingPublishTime") or b.get("publishTime"), limit=10) or "-"
 
-            if bid_total >= 10 or buyer_cnt >= 2:
+            if bid_total >= 50 or buyer_cnt >= 2:
                 tier = "高活采购/招采买家"
-            elif bid_total >= 3:
+            elif bid_total >= 10:
                 tier = "中活招采主体"
             elif bid_total >= 1:
                 tier = "有招采记录"
@@ -431,6 +452,9 @@ async def _probe_async(candidates: Sequence[Mapping[str, str]]) -> Dict[str, Any
                 "oper_status": status,
                 "industry": industry,
                 "reg_capital": reg_cap,
+                "reg_capital_value": float(reg_val) if isinstance(reg_val, (int, float)) else 0.0,
+                "found_time": found_time,
+                "annual_turnover": annual_turnover,
                 "address": addr,
                 "bidding_total": bid_total,
                 "buyer_sample_count": buyer_cnt,
@@ -438,7 +462,7 @@ async def _probe_async(candidates: Sequence[Mapping[str, str]]) -> Dict[str, Any
                 "latest_bid_date": latest_date,
                 "latest_bid_title": latest_title,
                 "activity_tier": tier,
-                "high_activity": bool(bid_total >= 3 or buyer_cnt >= 1),
+                "high_activity": bool(bid_total >= 10 or buyer_cnt >= 1),
             }
 
         results = await asyncio.gather(*[_one(c) for c in candidates])

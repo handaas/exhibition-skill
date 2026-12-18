@@ -66,7 +66,7 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
     if pav_dist:
         charts.append(
             _chart_block(
-                "重点参展展馆分布（次）",
+                "重点参展展馆分布 TOP 8（次）",
                 "bar",
                 {"type": "bar", "orient": "h", "names": [str(r.get("展馆"))[:18] for r in pav_dist[:8]][::-1], "values": [float(r.get("参展次数") or 0) for r in pav_dist[:8]][::-1]},
             )
@@ -79,6 +79,53 @@ def render_exhibition_calendar_html(payload: Mapping[str, Any]) -> str:
                 {"type": "line", "area": True, "x": [str(r.get("年份")) for r in yt], "series": [{"name": "参展次数", "data": [float(r.get("参展次数") or 0) for r in yt]}]},
             )
         )
+    rep_chart_rows = [x for x in (forensics.get("repeat_stickiness") or []) if isinstance(x, Mapping) and float(x.get("editions") or 0) > 0][:8]
+    if len(rep_chart_rows) >= 2:
+        charts.append(
+            _chart_block(
+                "复展粘性核心展会品牌 TOP 8（届）",
+                "bar",
+                {
+                    "type": "bar",
+                    "orient": "h",
+                    "names": [str(r.get("brand") or "-")[:18] for r in rep_chart_rows][::-1],
+                    "values": [float(r.get("editions") or 0) for r in rep_chart_rows][::-1],
+                },
+            )
+        )
+    bp_chart = forensics.get("buyer_probe") or {}
+    buyer_chart_rows = [
+        x for x in (bp_chart.get("buyer_leads") or [])
+        if isinstance(x, Mapping) and float(x.get("bidding_total") or 0) > 0
+    ][:8]
+    if len(buyer_chart_rows) >= 2:
+        charts.append(
+            _chart_block(
+                "同展高活招采买家公开标讯规模 TOP 8（条）",
+                "bar",
+                {
+                    "type": "bar",
+                    "orient": "h",
+                    "names": [str(r.get("enterprise") or "-")[:16] for r in buyer_chart_rows][::-1],
+                    "values": [float(r.get("bidding_total") or 0) for r in buyer_chart_rows][::-1],
+                },
+            )
+        )
+    else:
+        reg_top = list(((forensics.get("focus_cr3") or {}).get("region") or {}).get("top3") or [])
+        if len(reg_top) >= 2:
+            charts.append(
+                _chart_block(
+                    "重点参展区域集聚分布（场）",
+                    "bar",
+                    {
+                        "type": "bar",
+                        "orient": "h",
+                        "names": [str(r.get("name") or "-") for r in reg_top][::-1],
+                        "values": [float(r.get("count") or 0) for r in reg_top][::-1],
+                    },
+                )
+            )
     if not charts:
         qr = ds.get("quality_report") or {}
         cov = int(qr.get("coverage_pct") or 0)
@@ -317,7 +364,7 @@ const EX_DATA = {ex_json};
   if(typeof echarts==='undefined'||typeof handaasChartOption!=='function') return;
   document.querySelectorAll('.chart-frame').forEach(function(frame){{
     var el=frame.querySelector('.chart-canvas'); if(!el) return;
-    try{{var spec=JSON.parse(el.getAttribute('data-spec')||'{{}}');var opt=handaasChartOption(spec);if(!opt)return;var ch=echarts.init(el,null,{{renderer:'svg'}});ch.setOption(opt);frame.setAttribute('data-chart-state','interactive');var st=frame.querySelector('.chart-status');if(st)st.textContent='交互视图已就绪';}}catch(e){{}}
+    try{{var spec=JSON.parse(el.getAttribute('data-spec')||'{{}}');var opt=handaasChartOption(spec);if(!opt)return;var ch=echarts.init(el,null,{{renderer:'svg'}});ch.setOption(opt);frame.setAttribute('data-chart-state','ready');var st=frame.querySelector('.chart-status');if(st)st.textContent='';}}catch(e){{}}
   }});
 }})();
 </script>

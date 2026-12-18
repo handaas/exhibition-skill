@@ -185,17 +185,25 @@ def clean_exhibition_payload(
                             "issue": derr,
                         })
             b_dt, e_dt, r_err = _parse_date_range(row)
+            is_placeholder_date = bool(b_dt and b_dt.year == 2000 and b_dt.month == 1 and b_dt.day == 1)
+            if is_placeholder_date:
+                row["_placeholder_date"] = True
+                anomalies.append({
+                    "dataset": dataset,
+                    "item": str(row.get("fairName") or row.get("展会名称") or "-")[:36],
+                    "issue": f"疑似占位日期({b_dt.isoformat()})，已从年度趋势图中隔离并保留明细标注",
+                })
             if r_err:
                 anomalies.append({
                     "dataset": dataset,
                     "item": str(row.get("fairName") or row.get("展会名称") or "-")[:36],
                     "issue": r_err,
                 })
-            phase, days_left = classify_fair_window(b_dt, e_dt, as_of=ref_date)
+            phase, days_left = ("日期待核", None) if is_placeholder_date else classify_fair_window(b_dt, e_dt, as_of=ref_date)
             row["_temporal_status"] = phase
             row["_days_left"] = days_left
-            row["_norm_begin_date"] = b_dt.strftime("%Y-%m-%d") if b_dt else ""
-            row["_norm_end_date"] = e_dt.strftime("%Y-%m-%d") if e_dt else ""
+            row["_norm_begin_date"] = "" if is_placeholder_date else (b_dt.strftime("%Y-%m-%d") if b_dt else "")
+            row["_norm_end_date"] = "" if is_placeholder_date else (e_dt.strftime("%Y-%m-%d") if e_dt else "")
 
             fid = norm_key(row.get("_id") or row.get("fairId") or row.get("id"))
             fname = norm_key(row.get("fairName") or row.get("展会名称") or row.get("name"))
@@ -222,8 +230,22 @@ def clean_exhibition_payload(
                 seen.add(sig)
 
         else:  # exhibitor
-            ename = norm_key(row.get("name") or row.get("entName") or row.get("enterpriseName") or row.get("企业名称"))
-            fair_ref = norm_key(row.get("fairName") or row.get("latestFair") or row.get("最新展会"))
+            ent_info = row.get("enterprise_info") if isinstance(row.get("enterprise_info"), Mapping) else {}
+            latest_fair = row.get("latestFair") if isinstance(row.get("latestFair"), Mapping) else {}
+            ename = norm_key(
+                ent_info.get("name")
+                or row.get("name")
+                or row.get("entName")
+                or row.get("enterpriseName")
+                or row.get("企业名称")
+                or row.get("展商名称")
+            )
+            fair_ref = norm_key(
+                latest_fair.get("fairName")
+                or row.get("fairName")
+                or row.get("latestFair")
+                or row.get("最新展会")
+            )
             sig = ("exhibitor", ename) if ename else ("exhibitor_fair", ename, fair_ref)
             if any(sig[1:]):
                 if sig in seen:

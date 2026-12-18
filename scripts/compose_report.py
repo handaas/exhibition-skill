@@ -40,6 +40,7 @@ def html_to_pdf(h, p): return None
 
 
 
+from common import billing_unconfirmed
 from common import REPORT_BANNER, REPORT_TYPE, attach_pagination, call_tool_once, collect_detail_pages, json_dumps, load_json_file, paid_call_scope, print_json
 import mcp_client
 from exhibition_conclusions import synthesize_exhibition_conclusions
@@ -79,7 +80,7 @@ def _safe_filename(name: str) -> str:
 
 
 def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> List[Dict[str, str]]:
-    """Produce Exhibition Calendar Excel & Offline Calendar HTML (with L3/L4 forensics & opt-in hiding)."""
+    """Produce V3 confirmed deliverables for default enterprise mode (Excel + Word; HTML charts in-memory only)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     subject = payload.get("subject") or {}
     ds = payload.get("data_source") or {}
@@ -100,12 +101,9 @@ def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> Lis
         )
     safe_name = _safe_filename(str(subject.get("enterprise") or subject.get("match_raw") or "展会营销"))
     xlsx_path = out_dir / f"线下营销参展日历与获客名单_{safe_name}.xlsx"
-    html_path = out_dir / f"线下参展排期与倒计时日历_{safe_name}.html"
     build_exhibition_workbook(payload, xlsx_path)
-    html_path.write_text(render_exhibition_calendar_html(payload), encoding="utf-8")
     deliverables = [
         {"kind": "xlsx", "title": "线下营销参展日历与获客名单（Excel）", "path": str(xlsx_path)},
-        {"kind": "calendar_html", "title": "线下参展排期与倒计时日历（HTML）", "path": str(html_path)},
     ]
     payload["deliverables"] = deliverables
     return deliverables
@@ -208,6 +206,9 @@ def _int(value: Any) -> Optional[int]:
 def _safe_call(tool: str, arguments: Dict[str, Any]) -> Any:
     try:
         result = call_tool_once(mcp_client.call_tool, tool, arguments)
+        pending = billing_unconfirmed(result)
+        if pending:
+            return pending
         if _is_api_error(result):
             return {"_error": "API错误"}
         return result
@@ -303,32 +304,34 @@ def _enrich_metrics_with_profile(metrics: List[Dict[str, Any]], record: Any) -> 
         metrics.append({"label": "法定代表人", "value": _prof["legal_rep"], "hint": "工商登记法定代表人"})
     return metrics
 
-def _derive_core_metrics(metrics: List[Dict[str, Any]], core: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def _derive_core_metrics(metrics: List[Dict[str, Any]], core: Mapping[str, Any], *, full_coverage: bool = False) -> List[Dict[str, Any]]:
     """Derive additional metrics from core analysis sections."""
     pav_dist = core.get("pavilion_dist", []) if isinstance(core, dict) else []
     year_trend = core.get("year_trend", []) if isinstance(core, dict) else []
+    pfx = "" if full_coverage else "展示样本"
+    hint_base = "基于已完整采集的公开参展记录" if full_coverage else "基于本次采集展示样本"
     if isinstance(pav_dist, list) and pav_dist:
-        metrics.append({"label": "展示样本参展展馆数", "value": str(len(pav_dist)), "hint": "仅基于本次展示样本，不是全量"})
+        metrics.append({"label": f"{pfx}参展展馆数", "value": str(len(pav_dist)), "hint": hint_base})
         try:
             nums = [int(r.get("参展次数", 0)) for r in pav_dist if r.get("参展次数")]
             total = sum(nums)
             if total > 0:
                 top3 = sum(sorted(nums, reverse=True)[:3])
-                metrics.append({"label": "展示样本展馆CR3", "value": f"{top3/total*100:.1f}%", "hint": "仅基于本次展示样本，不能代表全量"})
+                metrics.append({"label": f"{pfx}展馆CR3", "value": f"{top3/total*100:.1f}%", "hint": hint_base})
         except (ValueError, TypeError):
             pass
     if isinstance(year_trend, list) and year_trend:
-        metrics.append({"label": "展示样本活跃年份数", "value": str(len(year_trend)), "hint": "仅基于本次展示样本"})
+        metrics.append({"label": f"{pfx}活跃年份数", "value": str(len(year_trend)), "hint": hint_base})
         try:
             years = sorted([str(r.get("年份", "")) for r in year_trend if r.get("年份")], reverse=True)
             if years:
-                metrics.append({"label": "展示样本最新参展年份", "value": years[0], "hint": "仅基于本次展示样本"})
+                metrics.append({"label": f"{pfx}最新参展年份", "value": years[0], "hint": hint_base})
             peak_rows = [(str(r.get("年份", "")), int(r.get("参展次数", 0))) for r in year_trend if r.get("参展次数")]
             if peak_rows:
                 peak_value = max(v for _, v in peak_rows)
                 peak_years = [y for y, v in peak_rows if v == peak_value]
                 label = "、".join(f"{y}年" for y in peak_years)
-                metrics.append({"label": "展示样本参展峰值", "value": f"{label} 各{peak_value}次" if len(peak_years) > 1 else f"{label} {peak_value}次", "hint": "仅基于本次展示样本；并列峰值逐项列出"})
+                metrics.append({"label": f"{pfx}参展峰值", "value": f"{label} 各{peak_value}次" if len(peak_years) > 1 else f"{label} {peak_value}次", "hint": f"{hint_base}；并列峰值逐项列出"})
         except (ValueError, TypeError):
             pass
     return metrics
@@ -456,14 +459,21 @@ def _participation_rows(payload: Any, search_keyword: Optional[str] = None) -> L
     for item in _first_list(payload):
         if not isinstance(item, dict):
             continue
+        is_ph = bool(item.get("_placeholder_date"))
+        if not is_ph:
+            b0 = _text(item.get("fairBeginTime"))[:10]
+            if b0 == "2000-01-01":
+                is_ph = True
         row = {
             "展会ID": _text(item.get("_id")) or "-",
             "展会名称": _text(item.get("fairName")) or "-",
-            "展会日期": _fair_date_range(item),
+            "展会日期": (f"{_fair_date_range(item)}（疑似占位日期）" if is_ph else _fair_date_range(item)),
             "展馆": _text(item.get("fairPavilion")) or "-",
-            "排期状态": _fair_status(item),
+            "排期状态": ("日期待核" if is_ph else _fair_status(item)),
             "展会亮点": _plain_text(item.get("fairDesc"), limit=120) or "-",
         }
+        if is_ph:
+            row["_placeholder_date"] = True
         if search_keyword:
             keyword = "".join(search_keyword.casefold().split())
             fair_name = "".join(_text(item.get("fairName")).casefold().split())
@@ -499,16 +509,38 @@ def build_core_analysis(
             ("hallCount", "展厅数量"),
         ],
     )
-    exhibitor_rows = _table_from(
-        exhibitor,
-        [
-            ("exhibitorName", "展商名称"),
-            ("fairName", "参展展会"),
-            ("fairIndustry", "所属行业"),
-            ("fairRegion", "展会区域"),
-            ("boothNo", "展位号"),
-        ],
-    )
+    exhibitor_rows: List[Dict[str, Any]] = []
+    for item in _first_list(exhibitor):
+        if not isinstance(item, dict):
+            continue
+        ent = item.get("enterprise_info") if isinstance(item.get("enterprise_info"), Mapping) else {}
+        lf = item.get("latestFair") if isinstance(item.get("latestFair"), Mapping) else {}
+        addr_obj = ent.get("address") if isinstance(ent.get("address"), Mapping) else {}
+        ind_obj = ent.get("industry") if isinstance(ent.get("industry"), Mapping) else {}
+        ind_12315 = ent.get("industry_12315") if isinstance(ent.get("industry_12315"), Mapping) else {}
+        ex_name = _text(ent.get("name") or item.get("exhibitorName") or item.get("name")) or "-"
+        lf_name = _text(lf.get("fairName") or item.get("fairName") or item.get("latestFair")) or "-"
+        ind_txt = _text(
+            ind_12315.get("secondIndustry")
+            or ind_obj.get("firstIndustry")
+            or item.get("fairIndustry")
+            or (", ".join(lf.get("fairIndustries") or []) if isinstance(lf.get("fairIndustries"), list) else "")
+        ) or "-"
+        reg_txt = _text(
+            " ".join(x for x in (str(addr_obj.get("province") or ""), str(addr_obj.get("city") or ""), str(addr_obj.get("district") or "")) if x)
+            or item.get("fairRegion")
+        ) or "-"
+        f_cnt = item.get("fairCount")
+        exhibitor_rows.append({
+            "展商名称": ex_name,
+            "企业名称": ex_name,
+            "参展展会": lf_name,
+            "最新展会": lf_name,
+            "参展次数": str(f_cnt) if f_cnt not in (None, "") else "-",
+            "所属行业": ind_txt,
+            "展会区域": reg_txt,
+            "展位号": _text(item.get("boothNo") or item.get("latestFairBeginTime")) or "-",
+        })
     fair_exhibitor_rows = _table_from(
         fair_exhibitors,
         [
@@ -581,7 +613,11 @@ def _year_trend_from(rows: Sequence[Mapping[str, Any]], date_key: str) -> List[D
     import re as _re
     counts: Dict[str, int] = {}
     for r in rows:
+        if r.get("_placeholder_date"):
+            continue
         raw = str(r.get(date_key) or "")
+        if "2000-01-01" in raw or "占位日期" in raw:
+            continue
         m = _re.search(r"(20\d{2})", raw)
         if not m:
             continue
@@ -1214,7 +1250,7 @@ def build_payload(
     search_target: str = "all",
     fair_exhibitors: Optional[str] = None,
     fair_result_index: Optional[int] = None,
-    max_pages: int = 1,
+    max_pages: int = 6,
     include_extended: bool = False,
     deep_probe: bool = False,
     probe_top: int = 10,
@@ -1306,39 +1342,69 @@ def build_payload(
     core = build_core_analysis(participation, venue, exhibition, exhibitor, search_keyword=search_keyword)
     similar_raw = None
     top_part = (core.get("participation") or [{}])[0] if isinstance(core.get("participation"), list) and core.get("participation") else {}
-    sim_kw = search_keyword or str(top_part.get("展会名称") or "")
-    if include_extended and sim_kw and sim_kw != "-" and T_SIMILAR in _available_tool_names():
-        similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": sim_kw, "pageIndex": 1, "pageSize": min(max(page_size, 20), 50)})
-        if _is_api_error(similar_raw) or not _first_list(similar_raw):
-            short_kw = _re.sub(r"第[一二三四五六七八九十百\d]+届|\d{4}年?", "", sim_kw).strip()
-            short_kw = _re.sub(r"(?:国际)?(?:博览会|展览会|交易会|展示会|峰会|大会)$", "", short_kw).strip()
-            if short_kw and short_kw != sim_kw and len(short_kw) >= 2:
-                similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": short_kw, "pageIndex": 1, "pageSize": min(max(page_size, 20), 50)})
+    avail_tools = _available_tool_names()
+    resolved_fair_id = ""
+    resolved_fair_name = ""
+    for p_row in (core.get("participation") or [])[:5]:
+        fid = str(p_row.get("展会ID") or "").strip()
+        if fid and fid != "-":
+            resolved_fair_id = fid
+            resolved_fair_name = str(p_row.get("展会名称") or "").strip()
+            break
+    # Participation records often omit _id; resolve the latest flagship fair's real _id via exhibition_search
+    if include_extended and not resolved_fair_id and top_part and T_EXHIBITION in avail_tools:
+        for p_row in (core.get("participation") or [])[:3]:
+            fname = str(p_row.get("展会名称") or "").strip()
+            if not fname or fname == "-":
+                continue
+            es_probe = _safe_call(T_EXHIBITION, {"matchKeyword": fname, "pageIndex": 1, "pageSize": 5})
+            es_rows = [r for r in _first_list(es_probe) if isinstance(r, dict) and r.get("_id")]
+            if es_rows:
+                resolved_fair_id = str(es_rows[0].get("_id")).strip()
+                resolved_fair_name = str(es_rows[0].get("fairName") or fname).strip()
+                break
+    if include_extended and resolved_fair_id and T_SIMILAR in avail_tools:
+        similar_raw = _safe_call(T_SIMILAR, {"matchKeyword": resolved_fair_id, "pageIndex": 1, "pageSize": min(max(page_size, 20), 50)})
         if similar_raw is not None and not _is_api_error(similar_raw):
             similar_raw, h_sim = clean_exhibition_payload(similar_raw, dataset="相似展会", kind="fair")
             hygiene_audits.append(h_sim)
             core["similar_exhibitions"] = [r for r in _first_list(similar_raw) if isinstance(r, dict)]
     # In enterprise mode, auto-fetch co-exhibitors from the enterprise's representative exhibition so buyer/exhibitor sheets are populated
-    if include_extended and not core.get("fair_exhibitors") and not core.get("exhibitor") and T_FAIR_EXHIBITORS in _available_tool_names():
-        for p_row in (core.get("participation") or [])[:3]:
-            fid = str(p_row.get("展会ID") or "").strip()
-            if fid and fid != "-":
-                fe_raw = _safe_call(T_FAIR_EXHIBITORS, {"matchKeyword": fid, "pageIndex": 1, "pageSize": min(max(page_size, 30), 50)})
-                if isinstance(fe_raw, dict) and not _is_api_error(fe_raw):
-                    fe_list = _fair_exhibitor_rows(fe_raw)
-                    if fe_list:
-                        core["fair_exhibitors"] = fe_list
-                        break
+    if include_extended and not core.get("fair_exhibitors") and not core.get("exhibitor") and resolved_fair_id and T_FAIR_EXHIBITORS in avail_tools:
+        fe_raw = _safe_call(T_FAIR_EXHIBITORS, {"matchKeyword": resolved_fair_id, "pageIndex": 1, "pageSize": min(max(page_size, 30), 50)})
+        if isinstance(fe_raw, dict) and not _is_api_error(fe_raw):
+            fe_list = _table_from(fe_raw, [("name", "企业名称"), ("nameId", "企业ID")])
+            if fe_list:
+                core["fair_exhibitors"] = fe_list
+                subject["selected_fair"] = {
+                    "id": resolved_fair_id,
+                    "name": resolved_fair_name or str(top_part.get("展会名称") or "-"),
+                    "total_exhibitors": _safe_total(fe_raw),
+                }
     data_hygiene = summarize_exhibition_hygiene(hygiene_audits)
     metrics = build_metrics(participation, venue, exhibition, exhibitor)
     # --- Enterprise profile enrichment (from fuzzy_search) ---
-    _enrich_metrics_with_profile(metrics, resolved.get("record") if isinstance(resolved, dict) else None)
-    _derive_core_metrics(metrics, core if isinstance(core, dict) else {})
+    prof_rec = resolved.get("record") if isinstance(resolved, dict) else None
+    if not isinstance(prof_rec, dict) and enterprise and resolved.get("resolved") and include_extended and T_FUZZY in avail_tools:
+        fz_prof = _safe_call(T_FUZZY, {"matchKeyword": enterprise, "pageIndex": 1, "pageSize": 3})
+        for cand_r in _first_list(fz_prof):
+            if isinstance(cand_r, dict) and _text(cand_r.get("name")) == enterprise:
+                prof_rec = cand_r
+                break
+    _enrich_metrics_with_profile(metrics, prof_rec)
+    part_full = bool(isinstance(participation, dict) and isinstance(participation.get("_pagination"), dict) and participation["_pagination"].get("source_exhausted"))
+    _derive_core_metrics(metrics, core if isinstance(core, dict) else {}, full_coverage=part_full)
     report = apply_content_review(
         _assemble(subject, core, metrics, dry_run=False, search_mode=search_mode, tool_errors=_failed_tools({"展会参与": participation, "展馆查询": venue, "展会查询": exhibition, "展商查询": exhibitor}))
     )
     if similar_raw is not None and not _is_api_error(similar_raw):
         report.setdefault("data_source", {}).setdefault("products", []).append({"name": "相似展会", "product_id": "66d5b7e1537c3f61d646c510"})
+    if isinstance(core.get("fair_exhibitors"), list) and core["fair_exhibitors"]:
+        report.setdefault("data_source", {}).setdefault("products", []).append({"name": "指定展会参展企业", "product_id": "66a2684651cde0f1e3aeff5a"})
+    if part_full and isinstance(core.get("sections"), list):
+        for sec in core["sections"]:
+            if isinstance(sec, dict) and sec.get("key") in ("pavilion_dist", "year_trend"):
+                sec["note"] = f"基于已完整采集的全部 {len(core.get('participation') or [])} 条公开参展记录统计（已自动隔离占位日期异常）"
     report = attach_pagination(report, {"展会参与明细": participation, "展馆查询": venue, "展会查询": exhibition, "展商查询": exhibitor})
     probe_res: Optional[Dict[str, Any]] = None
     if deep_probe and probe_top > 0:
@@ -1388,7 +1454,7 @@ def _fair_search_subject(keyword: str, mode: str) -> Dict[str, Any]:
 def _build_fair_search_payload(
     keyword: str,
     page_size: int,
-    max_pages: int = 1,
+    max_pages: int = 6,
     *,
     deep_probe: bool = False,
     probe_top: int = 10,
@@ -1437,7 +1503,7 @@ def _build_fair_exhibitors_payload(
     keyword: str,
     page_size: int,
     fair_result_index: Optional[int],
-    max_pages: int = 1,
+    max_pages: int = 6,
     *,
     deep_probe: bool = False,
     probe_top: int = 10,
@@ -1538,13 +1604,18 @@ def main() -> None:
     parser.add_argument("--search-target", choices=["all", "exhibition"], default="all", help="检索目标；exhibition 仅查询展会，不连带查询展商")
     parser.add_argument("--fair-exhibitors", help="指定展会参展企业模式：输入展会名称/关键词，内部先检索展会再以真实展会ID查询参展企业")
     parser.add_argument("--fair-result-index", type=int, help="指定展会参展企业模式：选择当前页第几条展会检索结果（从1开始；多条结果时必填）")
-    parser.add_argument("--page-size", type=int, default=10, help="分页大小（最多 50）")
-    parser.add_argument("--max-pages", type=int, default=1, help="规划的明细付费调用页数上限，默认1；先按 total 估算，只有必要且已授权时提高")
+    parser.add_argument("--mode", choices=["auto", "enterprise", "fair_leads", "active_exhibitors", "compare"], default="auto", help="分析场景模式：auto/enterprise/fair_leads/active_exhibitors/compare")
+    parser.add_argument("--compare", help="多竞品参展对标：逗号分隔 2–5 家企业名称")
+    parser.add_argument("--fair-id", help="指定旗舰展会业务ID（配合 --mode fair_leads 使用）")
+    parser.add_argument("--fair-filter", help="参展次数档位（如 5-10场/10-20场/20-50场，配合 --mode active_exhibitors 使用）")
+    parser.add_argument("--page-size", type=int, default=50, help="分页大小（最多 50，默认 50 以覆盖完整参展记录）")
+    parser.add_argument("--max-pages", type=int, help="单个明细范围的分页上限")
+    parser.add_argument("--fair-search-max-pages", type=int, help="仅在 fair_leads 模式设置行业展会检索页数上限（每页 20 条，默认最多 2 页）")
     parser.add_argument("--dry-run", action="store_true", help="不调用真实 MCP，使用样例数据组装报告骨架")
     parser.add_argument("--output", help="输出 JSON 路径；省略则打印到 stdout")
     parser.add_argument("--report-output", help="同时输出 HTML 报告（.html）与 Markdown 报告（.md）")
     parser.add_argument("--pdf-output", help="额外输出 PDF 报告（.pdf）；需要 Playwright + Chromium")
-    parser.add_argument("--probe-top", type=int, default=10, help="核查前N家目标/参展企业工商与招投标活跃度上限（默认10）")
+    parser.add_argument("--probe-top", type=int, default=8, help="核查前N家目标/参展企业工商与招投标活跃度上限（默认8）")
     parser.add_argument("--no-deep-probe", action="store_true", help="禁用同展高活招采买家关联核查（交付物自动省略对应板块）")
     parser.add_argument("--basic-only", action="store_true", help="仅调用基础展会工具，不探测相似展会推荐接口（交付物自动隐藏相似展会板块）")
     parser.add_argument("--no-deliverables", action="store_true", help="跳过生成参展日历 Excel 与排期日历看板 HTML")
@@ -1554,43 +1625,100 @@ def main() -> None:
         parser.error("--page-size 必须在 1 到 50 之间。")
     if args.max_pages is not None and args.max_pages < 1:
         parser.error("--max-pages 必须为正整数。")
-    if not args.enterprise and not args.dry_run and not (args.venue_region or args.fair_region or args.fair_industries or args.search_keyword or args.fair_exhibitors):
-        parser.error("至少需要 --enterprise（企业参展模式）、--venue-region / --fair-region / --fair-industries / --search 之一（市场检索模式）或 --fair-exhibitors；或使用 --dry-run。")
-    if args.search_target == "exhibition":
-        if not args.search_keyword:
-            parser.error("--search-target exhibition 必须与 --search 一起使用。")
-        if args.enterprise or args.venue_region or args.fair_region or args.fair_industries or args.fair_exhibitors:
-            parser.error("展会单项检索不可与企业、展馆、展商过滤或 --fair-exhibitors 混用。")
-    if args.fair_exhibitors:
-        if args.enterprise or args.venue_region or args.fair_region or args.fair_industries or args.search_keyword:
-            parser.error("--fair-exhibitors 是独立两跳模式，不可与企业、展馆、展商过滤或 --search 混用。")
-    elif args.fair_result_index is not None:
-        parser.error("--fair-result-index 只能与 --fair-exhibitors 一起使用。")
 
-    if args.dry_run:
-        payload = build_dry_run_payload(
-            args.enterprise or "示例科技有限公司",
-            args.keyword_type,
-            deep_probe=not args.no_deep_probe,
-            include_extended=not args.basic_only,
+    eff_mode = args.mode
+    if args.compare:
+        eff_mode = "compare"
+    if args.fair_search_max_pages is not None and eff_mode != "fair_leads":
+        parser.error("--fair-search-max-pages 仅用于 --mode fair_leads。")
+
+    if eff_mode in ("fair_leads", "active_exhibitors", "compare"):
+        from exhibition_scenarios import (
+            MAX_FAIR_SEARCH_PAGES,
+            build_dry_run_active_exhibitors_payload,
+            build_dry_run_compare_payload,
+            build_dry_run_fair_leads_payload,
+            collect_active_exhibitors_payload,
+            collect_compare_payload,
+            collect_fair_leads_payload,
         )
+        if args.fair_search_max_pages is not None and not 1 <= args.fair_search_max_pages <= MAX_FAIR_SEARCH_PAGES:
+            parser.error(f"--fair-search-max-pages 必须在 1 到 {MAX_FAIR_SEARCH_PAGES} 之间。")
+        if eff_mode == "compare":
+            comp_list = [x.strip() for x in _re.split(r"[,，]+", str(args.compare or args.enterprise or "")) if x.strip()]
+            if args.dry_run:
+                payload = build_dry_run_compare_payload(comp_list or ("示例医疗甲股份有限公司", "示例医疗乙股份有限公司"))
+            else:
+                if len(comp_list) < 2:
+                    parser.error("--compare 模式至少需要提供 2 家企业名称（逗号分隔）。")
+                payload = collect_compare_payload(comp_list, max_pages=args.max_pages if args.max_pages is not None else 6)
+        elif eff_mode == "fair_leads":
+            kw = args.search_keyword or args.fair_exhibitors or "医疗器械"
+            if args.dry_run:
+                payload = build_dry_run_fair_leads_payload(keyword=kw, fair_region=args.fair_region or "上海")
+            else:
+                payload = collect_fair_leads_payload(
+                    keyword=kw,
+                    fair_region=args.fair_region,
+                    fair_id=args.fair_id,
+                    fair_result_index=args.fair_result_index,
+                    max_pages=args.max_pages,
+                    fair_search_max_pages=args.fair_search_max_pages,
+                    probe_top=0 if args.no_deep_probe else max(0, args.probe_top),
+                )
+        else:  # active_exhibitors
+            if args.dry_run:
+                payload = build_dry_run_active_exhibitors_payload(
+                    fair_region=args.fair_region or "上海",
+                    fair_filter=args.fair_filter or "10-20场",
+                )
+            else:
+                payload = collect_active_exhibitors_payload(
+                    fair_region=args.fair_region or "上海",
+                    fair_filter=args.fair_filter or "10-20场",
+                    fair_industries=args.fair_industries,
+                    search_keyword=args.search_keyword,
+                    max_pages=args.max_pages if args.max_pages is not None else 8,
+                    probe_top=0 if args.no_deep_probe else max(0, args.probe_top),
+                )
     else:
-        payload = build_payload(
-            args.enterprise or "",
-            args.keyword_type,
-            args.venue_region,
-            args.fair_region,
-            args.fair_industries,
-            args.search_keyword,
-            args.page_size,
-            search_target=args.search_target,
-            fair_exhibitors=args.fair_exhibitors,
-            fair_result_index=args.fair_result_index,
-            max_pages=args.max_pages,
-            include_extended=not args.basic_only,
-            deep_probe=not args.no_deep_probe,
-            probe_top=max(0, args.probe_top),
-        )
+        if not args.enterprise and not args.dry_run and not (args.venue_region or args.fair_region or args.fair_industries or args.search_keyword or args.fair_exhibitors):
+            parser.error("至少需要 --enterprise（企业参展模式）、--venue-region / --fair-region / --fair-industries / --search 之一（市场检索模式）、--fair-exhibitors、--mode fair_leads|active_exhibitors 或 --compare；或使用 --dry-run。")
+        if args.search_target == "exhibition":
+            if not args.search_keyword:
+                parser.error("--search-target exhibition 必须与 --search 一起使用。")
+            if args.enterprise or args.venue_region or args.fair_region or args.fair_industries or args.fair_exhibitors:
+                parser.error("展会单项检索不可与企业、展馆、展商过滤或 --fair-exhibitors 混用。")
+        if args.fair_exhibitors:
+            if args.enterprise or args.venue_region or args.fair_region or args.fair_industries or args.search_keyword:
+                parser.error("--fair-exhibitors 是独立两跳模式，不可与企业、展馆、展商过滤或 --search 混用。")
+        elif args.fair_result_index is not None:
+            parser.error("--fair-result-index 只能与 --fair-exhibitors 一起使用。")
+
+        if args.dry_run:
+            payload = build_dry_run_payload(
+                args.enterprise or "示例科技有限公司",
+                args.keyword_type,
+                deep_probe=not args.no_deep_probe,
+                include_extended=not args.basic_only,
+            )
+        else:
+            payload = build_payload(
+                args.enterprise or "",
+                args.keyword_type,
+                args.venue_region,
+                args.fair_region,
+                args.fair_industries,
+                args.search_keyword,
+                args.page_size,
+                search_target=args.search_target,
+                fair_exhibitors=args.fair_exhibitors,
+                fair_result_index=args.fair_result_index,
+                max_pages=args.max_pages if args.max_pages is not None else 6,
+                include_extended=not args.basic_only,
+                deep_probe=not args.no_deep_probe,
+                probe_top=max(0, args.probe_top),
+            )
 
     payload = prepare_draft(payload)
 

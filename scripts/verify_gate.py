@@ -1,12 +1,28 @@
 #!/usr/bin/env python3
-"""V2 Step 3 — Deliverable Quality Gate for `exhibition-skill`."""
+"""V3 Step 3 — Deliverable Quality Gate for `exhibition-skill`.
+
+Enforces the exact mode-specific V3 deliverable matrix:
+  - `active_exhibitors` & `compare`: REQUIRED `data.json`, `*.html`, `*.docx`, `*.xlsx`; RETIRED `*.md`, `*.pdf`
+  - `fair_leads` & `enterprise`: REQUIRED `data.json`, `*.docx`, `*.xlsx`; RETIRED `*.html`, `*.md`, `*.pdf`
+  - Deep Word (.docx) checks across ALL modes: `docx_images >= 1`, `docx_tables >= 4`, `数据洞察`,
+    `口径与边界`, `术语注释`, zero `数据问题发现以及处理方式`, zero raw `**`, zero MCP/Skill-meta/forbidden leaks.
+  - Deep HTML checks for `active_exhibitors` & `compare`: `#v2-data-insights`, directly expanded `#v2-appendix`
+    (ONLY `口径与边界` + `指标口径与专业术语注释`), zero `数据问题发现以及处理方式`, working `.row-extra`
+    expand/filter JS hooks, and zero JS syntax errors (`node --check`).
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import pathlib
-import sys
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List
+
+from report_layout_flow import has_ordered_insight_copy
 
 _VISIBLE_MCP_RE = re.compile(r"(?:\bMCP\b|[a-z]+(?:-[a-z]+)*-mcp-server)", re.I)
 
@@ -54,7 +70,6 @@ def _strip_html_for_text(html_txt: str) -> str:
     cleaned = re.sub(r"<style\b[^>]*>.*?</style>", " ", cleaned, flags=re.S | re.I)
     return re.sub(r"<[^>]+>", " ", cleaned)
 
-from typing import Any, Dict, List
 
 FORBIDDEN_PHRASES = (
     "MCP 回数质检与清洗",
@@ -85,7 +100,11 @@ FORBIDDEN_PHRASES = (
     "商业落地抓手",
 )
 
-_VISIBLE_TIER_LEAK_RE = re.compile(r"(?:(?:穿透|核验|核查|投资|股东|关联|风控|传导|取证)\s*[（(]L[1-4][)）]|(?<![A-Za-z0-9/-])L[34](?![店层楼号铺室区座馆期门])(?=[\u4e00-\u9fff]{2}))")
+_VISIBLE_TIER_LEAK_RE = re.compile(
+    r"(?:(?:穿透|核验|核查|投资|股东|关联|风控|传导|取证)\s*[（(]L[1-4][)）]"
+    r"|(?<![A-Za-z0-9/-])L[34](?![店层楼号铺室区座馆期门])(?=[\u4e00-\u9fff]{2}))"
+)
+
 
 def _find_visible_tier_leaks(text: str) -> List[str]:
     if not text:
@@ -102,48 +121,41 @@ def _find_visible_tier_leaks(text: str) -> List[str]:
     return hits
 
 
-def _check_cross_file_consistency(
-    data: Dict[str, Any],
-    *,
-    md_text: str,
-    html_text: str,
-    errors: List[str],
-    checks: Dict[str, Any],
-) -> None:
-    """Verify data.json metrics and dry_run flag match rendered Markdown & HTML deliverables."""
+def _resolve_mode(data: Dict[str, Any]) -> str:
     ds = data.get("data_source") or {}
-    is_dry = bool(ds.get("dry_run"))
-    if not is_dry:
-        if md_text and "样例演练" in md_text:
-            errors.append("速报 Markdown 残留演练占位文本（样例演练），与实采 data.json 不一致")
-        if html_text and "样例演练" in html_text:
-            errors.append("HTML 报告残留演练占位文本（样例演练），与实采 data.json 不一致")
-
-    metrics = [m for m in (data.get("metrics") or []) if isinstance(m, dict)]
-    checked = 0
-    mismatches: List[str] = []
-    if md_text and metrics:
-        for m in metrics:
-            lbl = str(m.get("label") or "").strip()
-            val = str(m.get("value") or "").strip()
-            if not lbl or not val or val in ("-", "0", "0 条", "0 家"):
-                continue
-            checked += 1
-            # Check raw value or comma-formatted/stripped number presence in md
-            val_compact = val.replace(",", "")
-            md_compact = md_text.replace(",", "")
-            if val not in md_text and val_compact not in md_compact:
-                mismatches.append(f"{lbl}={val}")
-            if checked >= 3:
-                break
-    checks["cross_file_metrics_checked"] = checked
-    if mismatches and checked > 0 and len(mismatches) == checked:
-        errors.append(
-            f"速报 Markdown 与 data.json 核心指标不一致（疑似未重新生成旧速报）：{'、'.join(mismatches)}"
-        )
+    core = data.get("core_analysis") or {}
+    raw = str(ds.get("scenario_mode") or core.get("scenario_mode") or "").strip().lower()
+    if raw in ("active_exhibitors", "compare", "fair_leads", "enterprise", "default"):
+        return "enterprise" if raw in ("enterprise", "default") else raw
+    if core.get("fair_leads"):
+        return "fair_leads"
+    if core.get("active_exhibitors"):
+        return "active_exhibitors"
+    if core.get("exhibition_compare"):
+        return "compare"
+    return "enterprise"
 
 
-FORBIDDEN_LEGACY_FILES = ("report.html", "report.md")
+def _check_inline_js_syntax(html_txt: str) -> List[str]:
+    """Syntax-check all inline <script> blocks via `node --check` when node is available."""
+    node = shutil.which("node") or ("/opt/homebrew/bin/node" if pathlib.Path("/opt/homebrew/bin/node").is_file() else None)
+    if not node:
+        return []
+    errs: List[str] = []
+    scripts = re.findall(r"<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>", html_txt, flags=re.I)
+    for idx, sc in enumerate(scripts):
+        if not sc.strip():
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+            tf.write(sc)
+            tp = pathlib.Path(tf.name)
+        try:
+            proc = subprocess.run([node, "--check", str(tp)], capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0:
+                errs.append(f"script#{idx}: {(proc.stderr or 'syntax error').strip().splitlines()[-1][:140]}")
+        finally:
+            tp.unlink(missing_ok=True)
+    return errs
 
 
 def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False) -> Dict[str, Any]:
@@ -152,98 +164,142 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
     warnings: List[str] = []
     checks: Dict[str, Any] = {}
 
-    for leg in FORBIDDEN_LEGACY_FILES:
-        if (out_dir / leg).is_file():
-            errors.append(f"存在已废除的 V1 历史模板文件：{leg}")
-
     data_json = out_dir / "data.json"
-    html_files = sorted(p for p in out_dir.glob("*.html") if p.name != "report.html")
-    md_files = sorted(p for p in out_dir.glob("*.md") if p.name != "report.md")
-    xlsx_files = sorted(out_dir.glob("*.xlsx"))
-    docx_files = sorted(out_dir.glob("*.docx"))
-    pptx_files = sorted(out_dir.glob("*.pptx"))
-    pdf_files = sorted(out_dir.glob("*.pdf"))
+    html_files = sorted(p for p in out_dir.glob("*.html") if p.is_file())
+    md_files = sorted(p for p in out_dir.glob("*.md") if p.is_file())
+    pdf_files = sorted(p for p in out_dir.glob("*.pdf") if p.is_file())
+    xlsx_files = sorted(p for p in out_dir.glob("*.xlsx") if p.is_file() and not p.name.startswith("~$"))
+    docx_files = sorted(p for p in out_dir.glob("*.docx") if p.is_file() and not p.name.startswith("~$"))
+
+    data: Dict[str, Any] = {}
+    is_dry = False
+    scen_mode = "enterprise"
+    if data_json.is_file():
+        data = json.loads(data_json.read_text(encoding="utf-8"))
+        ds = data.get("data_source") or {}
+        is_dry = bool(ds.get("dry_run"))
+        scen_mode = _resolve_mode(data)
+        checks["scenario_mode"] = scen_mode
+        checks["schema_version"] = data.get("schema_version") or "v3"
+        checks["ai_insights_applied"] = bool(ds.get("ai_insights_applied"))
+        if require_ai_insights and not checks["ai_insights_applied"]:
+            errors.append("未检测到宿主 AI 深度研判注入（ai_insights_applied=false）")
+    else:
+        errors.append("缺少 V3 必需交付物：data.json")
+
+    expect_html = scen_mode in ("active_exhibitors", "compare")
+    checks["expect_html"] = expect_html
 
     files_found = {
         "data_json": str(data_json) if data_json.is_file() else None,
         "flagship_html": str(html_files[0]) if html_files else None,
-        "brief_md": str(md_files[0]) if md_files else None,
-        "xlsx": str(xlsx_files[0]) if xlsx_files else None,
         "docx": str(docx_files[0]) if docx_files else None,
-        "pptx": str(pptx_files[0]) if pptx_files else None,
-        "pdf": str(pdf_files[0]) if pdf_files else None,
+        "xlsx": str(xlsx_files[0]) if xlsx_files else None,
+        "html_all": [str(p) for p in html_files],
+        "md": [str(p) for p in md_files],
+        "pdf": [str(p) for p in pdf_files],
     }
-    for req_k in ("data_json", "flagship_html", "brief_md", "xlsx"):
-        if not files_found[req_k]:
-            errors.append(f"缺少 V2 必需交付物：{req_k}")
 
-    data: Dict[str, Any] = {}
-    if data_json.is_file():
-        data = json.loads(data_json.read_text(encoding="utf-8"))
-        ds = data.get("data_source") or {}
-        checks["schema_version"] = data.get("schema_version") or "v2"
-        checks["ai_insights_applied"] = bool(ds.get("ai_insights_applied"))
-        if require_ai_insights and not checks["ai_insights_applied"]:
-            errors.append("未检测到宿主 AI 深度研判注入（ai_insights_applied=false）")
-
-    if html_files:
-        txt = html_files[0].read_text(encoding="utf-8")
-        checks["html_svg_count"] = txt.count("<svg")
-        checks["html_highlight_count"] = txt.count('class="hl-')
-        if checks["html_svg_count"] < 1:
-            errors.append("旗舰 HTML 未检测到离线内嵌静态 SVG 图表")
-        if checks["html_highlight_count"] < 3:
-            errors.append(f"旗舰 HTML 结论性关键词语义高亮不足（{checks['html_highlight_count']}）")
-        for marker, label in (
-            ("exec-strip", "核心决策研判摘要条"),
-            ("bv-bento-caliber", "正式三段 Bento 口径组件"),
-            ("数据问题发现以及处理方式", "数据问题发现以及处理方式板块"),
-            ("bv-gloss-item", "专业术语注释"),
-            ("@media print", "原生 A4 打印/PDF 排版样式"),
-        ):
-            if marker not in txt:
-                errors.append(f"旗舰 HTML 缺少 {label}（{marker}）")
-        for bad in FORBIDDEN_PHRASES:
-            if bad in txt:
-                errors.append(f"旗舰 HTML 残留禁用旧文案：{bad}")
-        vis_html = _strip_html_for_text(txt)
-        mcp_leaks = _find_visible_mcp_leaks(vis_html)
-        if mcp_leaks:
-            errors.append(f"旗舰 HTML 可见正文残留底层术语 MCP：{'；'.join(mcp_leaks)}")
-        meta_leaks = _find_visible_skill_meta_leaks(vis_html)
-        if meta_leaks:
-            errors.append(f"旗舰 HTML 可见正文残留 Skill 自述/工程元描述：{'；'.join(meta_leaks)}")
-        tier_leaks = _find_visible_tier_leaks(vis_html)
-        if tier_leaks:
-            errors.append(f"HTML 可见正文残留内部层级标签：{'；'.join(tier_leaks)}")
-
+    # --- V3 Exact Mode-Specific Presence & Absence Enforcement ---
+    if not docx_files:
+        errors.append("缺少 V3 必需交付物：Word 专报 (.docx)")
+    if not xlsx_files:
+        errors.append("缺少 V3 必需交付物：Excel 线索台账 (.xlsx)")
     if md_files:
-        mtxt = md_files[0].read_text(encoding="utf-8")
-        for req in ("口径与边界", "数据范围", "参考依据", "需要注意的点"):
-            if req not in mtxt:
-                errors.append(f"IM 速报缺少正式口径项：{req}")
-        for bad in FORBIDDEN_PHRASES:
-            if bad in mtxt:
-                errors.append(f"IM 速报残留禁用旧文案：{bad}")
-        mcp_leaks = _find_visible_mcp_leaks(mtxt)
-        if mcp_leaks:
-            errors.append(f"IM 速报残留底层术语 MCP：{'；'.join(mcp_leaks)}")
-        meta_leaks = _find_visible_skill_meta_leaks(mtxt)
-        if meta_leaks:
-            errors.append(f"IM 速报残留 Skill 自述/工程元描述：{'；'.join(meta_leaks)}")
-        tier_leaks = _find_visible_tier_leaks(mtxt)
-        if tier_leaks:
-            errors.append(f"文字速报残留内部层级标签：{'；'.join(tier_leaks)}")
+        errors.append(f"存在已退场格式 Markdown 文件（V3 不再交付 .md）：{', '.join(p.name for p in md_files)}")
+    if pdf_files:
+        errors.append(f"存在已退场格式 PDF 文件（V3 不再交付 .pdf）：{', '.join(p.name for p in pdf_files)}")
+
+    if expect_html:
+        if not html_files:
+            errors.append(f"模式 `{scen_mode}` 缺少 V3 必需交付物：交互看板 HTML (.html)")
+        if (out_dir / "report.html").is_file():
+            errors.append("存在已废除的 V1 历史模板文件：report.html")
+    else:
+        if html_files:
+            errors.append(
+                f"模式 `{scen_mode}` 已退场 HTML（V3 仅交付 Word + Excel + data.json），存在多余文件：{', '.join(p.name for p in html_files)}"
+            )
 
     if data:
-        _check_cross_file_consistency(
-            data,
-            md_text=md_files[0].read_text(encoding="utf-8") if md_files else "",
-            html_text=_strip_html_for_text(html_files[0].read_text(encoding="utf-8")) if html_files else "",
-            errors=errors,
-            checks=checks,
-        )
+        retired_exts = {".md", ".pdf"} if expect_html else {".html", ".md", ".pdf"}
+        bad_delivs = [
+            str(d.get("path") or "")
+            for d in (data.get("deliverables") or [])
+            if isinstance(d, dict) and pathlib.Path(str(d.get("path") or "")).suffix.lower() in retired_exts
+        ]
+        if bad_delivs:
+            errors.append(f"data.json 的 deliverables 清单仍引用已退场格式：{', '.join(bad_delivs)}")
 
+
+    # --- Deep HTML Verification (ONLY for `active_exhibitors` & `compare`) ---
+    if expect_html and html_files:
+        txt = html_files[0].read_text(encoding="utf-8")
+        vis_html = _strip_html_for_text(txt)
+        checks["html_svg_count"] = txt.count("<svg")
+        checks["html_highlight_count"] = txt.count('class="hl-')
+        checks["html_empty_tbody_count"] = len(re.findall(r"<tbody\b[^>]*>\s*</tbody>", txt, re.I))
+        if checks["html_empty_tbody_count"] > 0:
+            errors.append(f"交互看板 HTML 存在空表格壳（{checks['html_empty_tbody_count']} 个空 <tbody>）")
+        if re.search(r'<div class="bv-cal-attn"[^>]*>\s*<div class="bv-cal-k">需要注意的点</div>\s*<div class="bv-attn-grid">\s*</div>\s*</div>', txt):
+            errors.append("交互看板 HTML 存在空的「需要注意的点」容器")
+        if checks["html_svg_count"] < 1:
+            errors.append("交互看板 HTML 未检测到离线内嵌静态 SVG 图表")
+        if checks["html_highlight_count"] < 3:
+            errors.append(f"交互看板 HTML 结论性关键词语义高亮不足（{checks['html_highlight_count']}）")
+        for marker, label in (
+            ('id="v2-data-insights"', "数据洞察板块"),
+            ('id="v2-appendix"', "直接展开的底部附录"),
+            ("bv-bento-caliber", "正式口径与边界组件"),
+            ("v2-appendix-box", "底部附录容器"),
+            ("bv-gloss-item", "专业术语注释"),
+            ("toggleFoldRows", "表格展开交互函数"),
+            ("filterTableRows", "表格实时筛选函数"),
+            ("@media print", "A4 打印样式"),
+        ):
+            if marker not in txt:
+                errors.append(f"交互看板 HTML 缺少 {label}（{marker}）")
+
+        if "数据问题发现以及处理方式" in vis_html:
+            errors.append("交互看板 HTML 可见正文残留已精简板块「数据问题发现以及处理方式」")
+        if not is_dry and "样例演练" in vis_html:
+            errors.append("交互看板 HTML 残留演练占位文本（样例演练），与实采 data.json 不一致")
+
+        # Verify data insights block & zero redundant exec-strip
+        has_old_exec = bool(re.search(r'<(?:section|div)\b[^>]*class="[^"]*\bexec-strip\b[^"]*"', vis_html, flags=re.I))
+        ins_items = re.findall(
+            r'<div\s+class="v2-ins-item\s+tone-[^"]*"[^>]*>[\s\S]*?(?=<div\s+class="v2-ins-item\s+tone-|</div>\s*</section>)',
+            re.sub(r"<(?:style|script)\b[^>]*>[\s\S]*?</(?:style|script)>", "", txt, flags=re.I),
+            flags=re.I,
+        )
+        checks["data_insights_html_count"] = len(ins_items)
+        checks["redundant_exec_strip_removed"] = not has_old_exec
+        if has_old_exec:
+            errors.append("交互看板 HTML 仍保留重复的旧 exec-strip 核心研判摘要条")
+        if not ins_items:
+            from data_insights_engine import INSIGHTS_INSUFFICIENT_NOTICE
+            if INSIGHTS_INSUFFICIENT_NOTICE not in vis_html:
+                errors.append("交互看板 HTML「数据洞察」缺少条目或证据不足说明")
+
+        js_errs = _check_inline_js_syntax(txt)
+        checks["html_js_syntax_errors"] = js_errs
+        if js_errs:
+            errors.append(f"交互看板 HTML 存在 JS 语法错误：{'；'.join(js_errs)}")
+
+        for bad in FORBIDDEN_PHRASES:
+            if bad in txt:
+                errors.append(f"交互看板 HTML 残留禁用旧文案：{bad}")
+        mcp_leaks = _find_visible_mcp_leaks(vis_html)
+        if mcp_leaks:
+            errors.append(f"交互看板 HTML 可见正文残留底层术语 MCP：{'；'.join(mcp_leaks)}")
+        meta_leaks = _find_visible_skill_meta_leaks(vis_html)
+        if meta_leaks:
+            errors.append(f"交互看板 HTML 可见正文残留 Skill 自述/工程元描述：{'；'.join(meta_leaks)}")
+        tier_leaks = _find_visible_tier_leaks(vis_html)
+        if tier_leaks:
+            errors.append(f"交互看板 HTML 可见正文残留内部层级标签：{'；'.join(tier_leaks)}")
+
+    # --- Excel Verification ---
     if xlsx_files:
         try:
             import openpyxl
@@ -251,7 +307,7 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
             checks["excel_sheets"] = len(wb.sheetnames)
             checks["excel_sheetnames"] = list(wb.sheetnames)
             if len(wb.sheetnames) < 2:
-                errors.append("Excel 工作表数量过少")
+                errors.append("Excel 工作表数量过少（须 ≥2 表）")
             x_parts = list(wb.sheetnames)
             for ws in wb.worksheets:
                 for row in ws.iter_rows(values_only=True):
@@ -259,6 +315,8 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
                         if isinstance(cell, str):
                             x_parts.append(cell)
             x_joined = "\n".join(x_parts)
+            if not is_dry and "样例演练" in x_joined:
+                errors.append("Excel 台账残留演练占位文本（样例演练），与实采 data.json 不一致")
             mcp_leaks = _find_visible_mcp_leaks(x_joined)
             if mcp_leaks:
                 errors.append(f"Excel 台账残留底层术语 MCP：{'；'.join(mcp_leaks)}")
@@ -274,12 +332,24 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
         except Exception as exc:
             errors.append(f"Excel 打开校验失败：{exc}")
 
+    # --- Deep Word (.docx) Verification (ALL 4 modes) ---
     if docx_files:
         try:
             import docx
-            d = docx.Document(docx_files[0])
+            d = docx.Document(str(docx_files[0]))
             checks["docx_paragraphs"] = len(d.paragraphs)
             checks["docx_tables"] = len(d.tables)
+            checks["docx_images"] = len(d.inline_shapes)
+
+            if checks["docx_images"] < 1:
+                errors.append(f"Word 专报缺少嵌入高清图表（docx_images={checks['docx_images']}，须 ≥1）")
+            if checks["docx_tables"] < 4:
+                errors.append(f"Word 专报结构化表格不足（docx_tables={checks['docx_tables']}，须 ≥4）")
+
+            para_joined = "\n".join(
+                [p.text for p in d.paragraphs if p.text]
+                + [c.text for t in d.tables for r in t.rows for c in r.cells if c.text]
+            )
             d_parts = [p.text for p in d.paragraphs if p.text]
             for tb in d.tables:
                 for row in tb.rows:
@@ -287,6 +357,27 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
                         if c.text:
                             d_parts.append(c.text)
             d_joined = "\n".join(d_parts)
+
+            from data_insights_engine import INSIGHTS_INSUFFICIENT_NOTICE
+
+            has_dx_di = "数据洞察" in para_joined and (
+                has_ordered_insight_copy(para_joined, data)
+                or INSIGHTS_INSUFFICIENT_NOTICE in para_joined
+            )
+            checks["data_insights_docx_ok"] = has_dx_di
+            if not has_dx_di:
+                errors.append("Word 专报缺少「数据洞察」先事实后判断的条目")
+            if "口径与边界" not in d_joined:
+                errors.append("Word 专报缺少「口径与边界」附录")
+            if "术语注释" not in d_joined:
+                errors.append("Word 专报缺少「术语注释」附录")
+            if "数据问题发现以及处理方式" in d_joined:
+                errors.append("Word 专报可见正文残留已精简板块「数据问题发现以及处理方式」")
+            if "**" in d_joined:
+                errors.append("Word 专报残留未渲染的 Markdown 粗体符号（**）")
+            if not is_dry and "样例演练" in d_joined:
+                errors.append("Word 专报残留演练占位文本（样例演练），与实采 data.json 不一致")
+
             mcp_leaks = _find_visible_mcp_leaks(d_joined)
             if mcp_leaks:
                 errors.append(f"Word 文档残留底层术语 MCP：{'；'.join(mcp_leaks)}")
@@ -302,36 +393,12 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
         except Exception as exc:
             errors.append(f"Word DOCX 校验失败：{exc}")
 
-    if pptx_files:
-        try:
-            from pptx import Presentation
-            prs = Presentation(pptx_files[0])
-            checks["pptx_slides"] = len(prs.slides)
-            p_parts: List[str] = []
-            for sl in prs.slides:
-                for sh in sl.shapes:
-                    if sh.has_text_frame and sh.text_frame.text:
-                        p_parts.append(sh.text_frame.text)
-                    if sh.has_table:
-                        for row in sh.table.rows:
-                            for c in row.cells:
-                                if c.text:
-                                    p_parts.append(c.text)
-            p_joined = "\n".join(p_parts)
-            mcp_leaks = _find_visible_mcp_leaks(p_joined)
-            if mcp_leaks:
-                errors.append(f"PPTX 演示文稿残留底层术语 MCP：{'；'.join(mcp_leaks)}")
-            meta_leaks = _find_visible_skill_meta_leaks(p_joined)
-            if meta_leaks:
-                errors.append(f"PPTX 演示文稿残留 Skill 自述/工程元描述：{'；'.join(meta_leaks)}")
-            tier_leaks = _find_visible_tier_leaks(p_joined)
-            if tier_leaks:
-                errors.append(f"PPTX 演示文稿残留内部层级标签：{'；'.join(tier_leaks)}")
-            for bad in FORBIDDEN_PHRASES:
-                if bad in p_joined:
-                    errors.append(f"PPTX 演示文稿残留禁用文案：{bad}")
-        except Exception as exc:
-            errors.append(f"PPTX 校验失败：{exc}")
+    # Universal V3 30-point Word (.docx) + HTML JS hard-gate (cover, font, insights, appendices, zero leaks)
+    _vg_scripts_dir = str(pathlib.Path(__file__).resolve().parent)
+    if _vg_scripts_dir not in sys.path:
+        sys.path.insert(0, _vg_scripts_dir)
+    from report_layout_flow import enforce_v3_directory_quality
+    enforce_v3_directory_quality(out_dir, checks, errors, files_map=files_found)
 
     return {
         "ok": len(errors) == 0,
@@ -345,10 +412,14 @@ def verify_directory(out_dir: pathlib.Path, *, require_ai_insights: bool = False
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dir", required=True, help="V2 deliverable output directory")
+    parser.add_argument("target_dir", nargs="?", help="V3 deliverable output directory (positional)")
+    parser.add_argument("--dir", dest="opt_dir", help="V3 deliverable output directory")
     parser.add_argument("--require-ai-insights", action="store_true")
     args = parser.parse_args()
-    res = verify_directory(pathlib.Path(args.dir), require_ai_insights=args.require_ai_insights)
+    raw_dir = args.opt_dir or args.target_dir
+    if not raw_dir:
+        parser.error("请提供输出目录（位置参数或 --dir）")
+    res = verify_directory(pathlib.Path(raw_dir), require_ai_insights=args.require_ai_insights)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res["ok"]:
         sys.exit(1)
